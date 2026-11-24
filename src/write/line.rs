@@ -478,24 +478,22 @@ impl LineProgram {
         }
 
         if op_advance != 0 {
-            // Using ConstAddPc can save a byte.
-            let (special_op_advance, const_add_pc) = if special + op_advance * line_range <= 255 {
-                (op_advance, false)
-            } else {
-                let op_range = (255 - special_base) / line_range;
-                (op_advance - op_range, true)
-            };
-
-            let special_op = special_op_advance * line_range;
-            if special + special_op <= 255 {
-                special += special_op;
+            let special_with_op = special + op_advance * line_range;
+            if special_with_op <= 255 {
+                special = special_with_op;
                 use_special = true;
-                if const_add_pc {
-                    self.instructions.push(LineInstruction::ConstAddPc);
-                }
             } else {
-                self.instructions
-                    .push(LineInstruction::AdvancePc(op_advance));
+                // Try using ConstAddPc to save a byte.
+                let op_advance_after_const_add = op_advance - (255 - special_base) / line_range;
+                let special_with_op = special + op_advance_after_const_add * line_range;
+                if special_with_op <= 255 {
+                    self.instructions.push(LineInstruction::ConstAddPc);
+                    special = special_with_op;
+                    use_special = true;
+                } else {
+                    self.instructions
+                        .push(LineInstruction::AdvancePc(op_advance));
+                }
             }
         }
 
