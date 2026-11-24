@@ -478,17 +478,16 @@ impl LineProgram {
         }
 
         if op_advance != 0 {
-            let special_with_op = special + op_advance * line_range;
-            if special_with_op <= 255 {
-                special = special_with_op;
+            let max_special_op_advance = (255 - special) / line_range;
+            if op_advance <= max_special_op_advance {
+                special += op_advance * line_range;
                 use_special = true;
             } else {
                 // Try using ConstAddPc to save a byte.
                 let op_advance_after_const_add = op_advance - (255 - special_base) / line_range;
-                let special_with_op = special + op_advance_after_const_add * line_range;
-                if special_with_op <= 255 {
+                if op_advance_after_const_add <= max_special_op_advance {
                     self.instructions.push(LineInstruction::ConstAddPc);
-                    special = special_with_op;
+                    special += op_advance_after_const_add * line_range;
                     use_special = true;
                 } else {
                     self.instructions
@@ -2251,6 +2250,20 @@ mod tests {
                         row,
                         vec![LineInstruction::AdvancePc(0x1234), LineInstruction::Copy],
                     ));
+
+                    if address_size == 8 {
+                        let mut row = base_row;
+                        // Large enough that `op_advance * line_range` overflows.
+                        // Resulting offset is only valid for 8-byte addresses.
+                        row.address_offset = u64::MAX / u64::from(line_range) + 1;
+                        tests.push((
+                            row,
+                            vec![
+                                LineInstruction::AdvancePc(row.address_offset),
+                                LineInstruction::Copy,
+                            ],
+                        ));
+                    }
 
                     let mut row = base_row;
                     row.line += 0x1234;
