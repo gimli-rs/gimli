@@ -75,6 +75,23 @@ pub struct LineProgram {
 }
 
 impl LineProgram {
+    /// Check if the writer supports the given encoding.
+    ///
+    /// Returns false if:
+    /// - `line_encoding.line_base` > 0.
+    /// - `line_encoding.line_base` + `line_encoding.line_range` <= 0.
+    /// - `line_encoding.minimum_instruction_length` == 0.
+    /// - `line_encoding.maximum_operations_per_instruction` == 0.
+    pub fn is_supported_line_encoding(line_encoding: LineEncoding) -> bool {
+        // We require that special opcodes be able to encode a line advance of 0.
+        // This simplifies the encoding logic. Not strictly necessary, and we
+        // could add support for this case if someone actually needed it.
+        line_encoding.line_base <= 0
+            && i64::from(line_encoding.line_base) + i64::from(line_encoding.line_range) > 0
+            && line_encoding.minimum_instruction_length != 0
+            && line_encoding.maximum_operations_per_instruction != 0
+    }
+
     /// Create a new `LineProgram`.
     ///
     /// `working_dir` defines the working directory of the compilation unit.
@@ -92,9 +109,7 @@ impl LineProgram {
     ///
     /// # Panics
     ///
-    /// Panics if `line_encoding.line_base` > 0.
-    ///
-    /// Panics if `line_encoding.line_base` + `line_encoding.line_range` <= 0.
+    /// Panics if `Self::is_supported_line_encoding(line_encoding)` is false.
     ///
     /// Panics if `working_dir`, `source_dir`, or `source_file` are empty or
     /// contain a null byte.
@@ -106,10 +121,7 @@ impl LineProgram {
         source_file: LineString,
         source_file_info: Option<FileInfo>,
     ) -> LineProgram {
-        // We require a special opcode for a line advance of 0.
-        // See the debug_asserts in generate_row().
-        assert!(line_encoding.line_base <= 0);
-        assert!(line_encoding.line_base + line_encoding.line_range as i8 > 0);
+        assert!(Self::is_supported_line_encoding(line_encoding));
         let mut program = LineProgram {
             none: false,
             encoding,
@@ -461,15 +473,14 @@ impl LineProgram {
         // Default to special advances of 0.
         let special_base = u64::from(OPCODE_BASE);
         // TODO: handle lack of special opcodes for 0 line advance
-        debug_assert!(self.line_encoding.line_base <= 0);
-        debug_assert!(self.line_encoding.line_base + self.line_encoding.line_range as i8 >= 0);
+        debug_assert!(Self::is_supported_line_encoding(self.line_encoding));
         let special_default = special_base.wrapping_sub(line_base);
         let mut special = special_default;
         let mut use_special = false;
 
         if line_advance != 0 {
             let special_line = (line_advance as u64).wrapping_sub(line_base);
-            if special_line < line_range {
+            if special_line < line_range.min(256 - special_base) {
                 special = special_base + special_line;
                 use_special = true;
             } else {
@@ -1252,7 +1263,7 @@ mod convert {
                 return Err(ConvertError::MissingCompilationName);
             };
 
-            if from_header.line_base() > 0 {
+            if !LineProgram::is_supported_line_encoding(line_encoding) {
                 return Err(ConvertError::InvalidLineBase);
             }
             let mut program = LineProgram::new(
@@ -1605,6 +1616,27 @@ mod tests {
     use crate::LittleEndian;
     use crate::read;
     use crate::write::{AttributeValue, Dwarf, EndianVec, Sections, Unit};
+
+    #[test]
+    fn test_is_supported_line_encoding() {
+        let supported = |f: fn(&mut LineEncoding)| {
+            let mut line_encoding = LineEncoding::default();
+            f(&mut line_encoding);
+            LineProgram::is_supported_line_encoding(line_encoding)
+        };
+        assert!(supported(|_| {}));
+        assert!(!supported(|e| e.line_base = 1));
+        assert!(!supported(|e| {
+            e.line_base = -5;
+            e.line_range = 5;
+        }));
+        assert!(supported(|e| {
+            e.line_base = -128;
+            e.line_range = 255;
+        }));
+        assert!(!supported(|e| e.minimum_instruction_length = 0));
+        assert!(!supported(|e| e.maximum_operations_per_instruction = 0));
+    }
 
     #[test]
     fn test_line_program() {
