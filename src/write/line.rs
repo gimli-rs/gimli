@@ -520,19 +520,28 @@ impl LineProgram {
         self.prev_row = self.row;
     }
 
-    fn op_advance(&self) -> u64 {
+    /// Return the operation advance from the previous row to the current row.
+    ///
+    /// If needed, emits `DW_LNS_fixed_advance_pc` so that the address advance
+    /// is a multiple of `minimum_instruction_length`, and adjusts the returned
+    /// operation advance to account for this.
+    fn op_advance(&mut self) -> u64 {
         debug_assert!(self.row.address_offset >= self.prev_row.address_offset);
         let mut address_advance = self.row.address_offset - self.prev_row.address_offset;
-        if self.line_encoding.minimum_instruction_length != 1 {
-            debug_assert_eq!(
-                self.row.address_offset % u64::from(self.line_encoding.minimum_instruction_length),
-                0
-            );
-            address_advance /= u64::from(self.line_encoding.minimum_instruction_length);
+        let mut prev_op_index = self.prev_row.op_index;
+        let minimum_instruction_length = u64::from(self.line_encoding.minimum_instruction_length);
+        if minimum_instruction_length != 1 {
+            let remainder = address_advance % minimum_instruction_length;
+            address_advance /= minimum_instruction_length;
+            if remainder != 0 {
+                self.instructions
+                    .push(LineInstruction::FixedAddPc(remainder as u16));
+                prev_op_index = 0;
+            }
         }
         address_advance * u64::from(self.line_encoding.maximum_operations_per_instruction)
             + self.row.op_index
-            - self.prev_row.op_index
+            - prev_op_index
     }
 
     /// Returns true if the line number program has no instructions.
@@ -825,7 +834,7 @@ enum LineInstruction {
     NegateStatement,
     SetBasicBlock,
     ConstAddPc,
-    // DW_LNS_fixed_advance_pc is not supported.
+    FixedAddPc(u16),
     SetPrologueEnd,
     SetEpilogueBegin,
     SetIsa(u64),
@@ -864,6 +873,10 @@ impl LineInstruction {
             NegateStatement => w.write_u8(constants::DW_LNS_negate_stmt.0)?,
             SetBasicBlock => w.write_u8(constants::DW_LNS_set_basic_block.0)?,
             ConstAddPc => w.write_u8(constants::DW_LNS_const_add_pc.0)?,
+            FixedAddPc(val) => {
+                w.write_u8(constants::DW_LNS_fixed_advance_pc.0)?;
+                w.write_u16(val)?;
+            }
             SetPrologueEnd => w.write_u8(constants::DW_LNS_set_prologue_end.0)?,
             SetEpilogueBegin => w.write_u8(constants::DW_LNS_set_epilogue_begin.0)?,
             SetIsa(val) => {
@@ -2495,6 +2508,10 @@ mod tests {
                             read::LineInstruction::ConstAddPc,
                         ),
                         (
+                            LineInstruction::FixedAddPc(0x1234),
+                            read::LineInstruction::FixedAddPc(0x1234),
+                        ),
+                        (
                             LineInstruction::SetPrologueEnd,
                             read::LineInstruction::SetPrologueEnd,
                         ),
@@ -2630,9 +2647,6 @@ mod tests {
         let dir1 = &b"dir1"[..];
         let file1 = &b"file1"[..];
 
-        let addresses = 0..50;
-        let lines = -10..25i64;
-
         for minimum_instruction_length in [1, 4] {
             for maximum_operations_per_instruction in [1, 3] {
                 for line_base in [-5, 0] {
@@ -2652,6 +2666,9 @@ mod tests {
                             LineString::String(file1.to_vec()),
                             None,
                         );
+
+                        let addresses = 0..50 * u64::from(minimum_instruction_length);
+                        let lines = -10..25i64;
                         for address_advance in addresses.clone() {
                             program.set_address(Address::Constant(0x1000));
                             program.row().line = 0x10000;
@@ -2659,8 +2676,7 @@ mod tests {
                             for line_advance in lines.clone() {
                                 {
                                     let row = program.row();
-                                    row.address_offset +=
-                                        address_advance * u64::from(minimum_instruction_length);
+                                    row.address_offset += address_advance;
                                     row.line = row.line.wrapping_add(line_advance as u64);
                                 }
                                 program.generate_row();
@@ -2698,10 +2714,7 @@ mod tests {
                             assert_eq!(line, 0x10000);
                             for line_advance in lines.clone() {
                                 let row = rows.next_row().unwrap().unwrap().1;
-                                assert_eq!(
-                                    row.address() - address,
-                                    address_advance * u64::from(minimum_instruction_length)
-                                );
+                                assert_eq!(row.address() - address, address_advance);
                                 assert_eq!(
                                     (row.line().unwrap().get() as i64) - (line as i64),
                                     line_advance
