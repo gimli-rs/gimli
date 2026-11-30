@@ -366,12 +366,21 @@ impl LineProgram {
 
     /// End the sequence, and reset the row to its default values.
     ///
-    /// Only the `address_offset` and op_index` fields of the current row are used.
+    /// The end of the sequence is the address of the first byte after the last
+    /// instruction in the sequence. This is given as an offset from the most recent
+    /// `set_address`, or the start of the sequence. The `op_index` of the end of the
+    /// sequence is 0.
     ///
-    /// This will emit an `EndSequence` instruction even if a sequence has not begun.
+    /// This will emit a `DW_LNE_end_sequence` instruction even if a sequence has not begun.
+    ///
+    /// # Panics
+    ///
+    /// Panics in debug builds if the `address_offset` of the end of the sequence is
+    /// before the `address_offset` and `op_index` of the previous row.
     pub fn end_sequence(&mut self, address_offset: u64) {
         self.in_sequence = false;
         self.row.address_offset = address_offset;
+        self.row.op_index = 0;
         let op_advance = self.op_advance();
         if op_advance != 0 {
             self.instructions
@@ -1399,6 +1408,10 @@ mod convert {
                     continue;
                 }
                 if self.from_row.end_sequence() {
+                    if self.from_row.op_index() != 0 {
+                        // TODO(breaking): better error
+                        return Err(ConvertError::MissingLineEndSequence);
+                    }
                     return Ok(Some(ConvertLineRow::EndSequence(self.from_row.address())));
                 }
                 return self.convert_pending_row().map(Some);
@@ -2447,6 +2460,7 @@ mod tests {
 
         let row = rows.next_row().unwrap().unwrap().1;
         assert_eq!(row.address(), 0x2040);
+        assert_eq!(row.op_index(), 0);
         assert!(row.end_sequence());
 
         assert!(rows.next_row().unwrap().is_none());
