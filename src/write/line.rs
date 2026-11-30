@@ -1406,13 +1406,6 @@ mod convert {
                     self.from_row.reset(self.from_program.header());
                     continue;
                 }
-                if self.from_row.end_sequence() {
-                    if self.from_row.op_index() != 0 {
-                        // TODO(breaking): better error
-                        return Err(ConvertError::MissingLineEndSequence);
-                    }
-                    return Ok(Some(ConvertLineRow::EndSequence(self.from_row.address())));
-                }
                 return self.convert_pending_row().map(Some);
             }
             Ok(None)
@@ -1422,6 +1415,13 @@ mod convert {
             if let Some(address) = self.address.take() {
                 self.pending = true;
                 Ok(ConvertLineRow::SetAddress(address))
+            } else if self.from_row.end_sequence() {
+                if self.from_row.op_index() != 0 {
+                    // TODO(breaking): better error
+                    return Err(ConvertError::MissingLineEndSequence);
+                }
+                self.pending = false;
+                Ok(ConvertLineRow::EndSequence(self.from_row.address()))
             } else {
                 self.pending = false;
                 Ok(ConvertLineRow::Row(self.convert_row()?))
@@ -1860,6 +1860,23 @@ mod tests {
                     program.end_sequence(0);
 
                     expected_instructions.extend_from_slice(&[LineInstruction::EndSequence]);
+
+                    // Set address only.
+                    expected_rows.push(ConvertLineRow::SetAddress(address));
+                    program.begin_sequence(Some(Address::Constant(address)));
+
+                    expected_rows.push(ConvertLineRow::EndSequence(0));
+                    expected_sequences.push(ConvertLineSequence {
+                        start: Some(address),
+                        end: ConvertLineSequenceEnd::Length(0),
+                        rows: core::mem::take(&mut sequence_rows),
+                    });
+                    program.end_sequence(0);
+
+                    expected_instructions.extend_from_slice(&[
+                        LineInstruction::SetAddress(Address::Constant(address)),
+                        LineInstruction::EndSequence,
+                    ]);
 
                     // Multiple `DW_LNE_set_address` with address advances.
                     // Offsets are relative to the most recent `DW_LNE_set_address`.
