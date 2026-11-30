@@ -166,6 +166,7 @@ where
     program: Program,
     row: LineRow,
     instructions: LineInstructions<R>,
+    sequence_started: bool,
 }
 
 type OneShotLineRows<R, Offset = <R as Reader>::Offset> =
@@ -189,6 +190,7 @@ where
             program,
             row,
             instructions,
+            sequence_started: false,
         }
     }
 
@@ -202,6 +204,7 @@ where
             program,
             row,
             instructions,
+            sequence_started: false,
         }
     }
 
@@ -234,11 +237,23 @@ where
                 Ok(Some(instruction)) => {
                     if self.row.execute(instruction, &mut self.program)? {
                         if self.row.tombstone {
+                            if self.row.end_sequence && self.sequence_started {
+                                // Edge case: the end sequence was after a tombstone
+                                // DW_LNE_set_address, but the sequence contains valid rows too.
+                                // We need to generate the end of sequence row, but we can't
+                                // know what address it should have. Use the next instruction
+                                // after the address register, so that the last row has a
+                                // non-empty range.
+                                self.row.advance_instruction(self.program.header())?;
+                                self.sequence_started = false;
+                                return Ok(Some((self.header(), &self.row)));
+                            }
                             // Perform any reset that was required for the tombstone row.
                             // Normally this is done when `next_row` is called again, but for
                             // tombstones we loop immediately.
                             self.row.reset(self.program.header());
                         } else {
+                            self.sequence_started = !self.row.end_sequence;
                             return Ok(Some((self.header(), &self.row)));
                         }
                     }
@@ -925,6 +940,17 @@ impl LineRow {
 
         // Step 2
         self.apply_operation_advance(u64::from(operation_advance), header)?;
+        Ok(())
+    }
+
+    pub(crate) fn advance_instruction<R: Reader>(
+        &mut self,
+        header: &LineProgramHeader<R>,
+    ) -> Result<()> {
+        let len = u64::from(header.line_encoding.minimum_instruction_length);
+        self.address = self.address.add_sized(len, header.address_size())?;
+        self.op_index = 0;
+        self.tombstone = false;
         Ok(())
     }
 
@@ -1860,6 +1886,34 @@ mod tests {
     use crate::read::{EndianSlice, Error};
     use crate::test_util::GimliSectionMethods;
     use test_assembler::{Endian, Label, LabelMaker, Section};
+
+    trait LineSectionMethods: Sized {
+        fn set_address(self, address: u64) -> Self;
+        fn end_sequence(self) -> Self;
+        fn copy(self) -> Self;
+        fn advance_pc(self, offset: u64) -> Self;
+        fn set_address_and_copy(self, address: u64) -> Self {
+            self.set_address(address).copy()
+        }
+    }
+
+    impl LineSectionMethods for Section {
+        fn set_address(self, address: u64) -> Self {
+            self.D8(0)
+                .D8(9)
+                .D8(constants::DW_LNE_set_address.0)
+                .D64(address)
+        }
+        fn end_sequence(self) -> Self {
+            self.D8(0).D8(1).D8(constants::DW_LNE_end_sequence.0)
+        }
+        fn copy(self) -> Self {
+            self.D8(constants::DW_LNS_copy.0)
+        }
+        fn advance_pc(self, offset: u64) -> Self {
+            self.D8(constants::DW_LNS_advance_pc.0).uleb(offset)
+        }
+    }
 
     #[test]
     fn test_parse_debug_line_32_ok() {
@@ -3233,5 +3287,114 @@ mod tests {
         assert_eq!(sequences[0].end, 4);
         assert_eq!(sequences[1].start, 11);
         assert_eq!(sequences[1].end, 14);
+    }
+
+    #[test]
+    fn test_tombstone_end_sequence() {
+        let section = Section::with_endian(Endian::Little);
+        let mut expected = Vec::new();
+
+        // Degenerate sequence with no rows. No tombstone, so the end of the sequence
+        // should still be returned.
+        let section = section.set_address(0x1000).advance_pc(4).end_sequence();
+        expected.push((0x1004, true));
+
+        // Tombstone after valid row.
+        let section = section
+            .set_address_and_copy(0x2000)
+            .set_address_and_copy(!0)
+            .advance_pc(4)
+            .end_sequence();
+        expected.push((0x2000, false));
+        expected.push((0x2001, true));
+
+        // Tombstone sequence, nothing expected.
+        let section = section
+            .set_address_and_copy(!0)
+            .advance_pc(4)
+            .end_sequence();
+
+        // Tombstone between valid rows.
+        let section = section
+            .set_address_and_copy(0x3000)
+            .set_address_and_copy(!0)
+            .advance_pc(4)
+            .set_address_and_copy(0x3010)
+            .advance_pc(4)
+            .end_sequence();
+        expected.push((0x3000, false));
+        expected.push((0x3010, false));
+        expected.push((0x3014, true));
+
+        // Tombstone after valid row and advance.
+        let section = section
+            .set_address_and_copy(0x4000)
+            .advance_pc(4)
+            .set_address_and_copy(!0)
+            .advance_pc(4)
+            .end_sequence();
+        expected.push((0x4000, false));
+        expected.push((0x4005, true));
+
+        let buf = section.get_contents().unwrap();
+        let program = make_test_program(EndianSlice::new(&buf, LittleEndian));
+
+        let mut rows = program.clone().rows();
+        let mut result = Vec::new();
+        while let Some((_, row)) = rows.next_row().unwrap() {
+            result.push((row.address(), row.end_sequence()));
+        }
+        assert_eq!(result, expected);
+    }
+
+    #[test]
+    fn test_tombstone_end_sequence_vliw() {
+        let section = Section::with_endian(Endian::Little);
+        let mut expected = Vec::new();
+
+        // Tombstone after valid row and advance op_index.
+        let section = section
+            .set_address_and_copy(0x1000)
+            .advance_pc(1)
+            .set_address_and_copy(!0)
+            .advance_pc(1)
+            .end_sequence();
+        expected.push((0x1000, 0, false));
+        expected.push((0x1004, 0, true));
+
+        // Tombstone after valid row and advance instruction + op_index.
+        let section = section
+            .set_address_and_copy(0x2000)
+            .advance_pc(5)
+            .set_address_and_copy(!0)
+            .advance_pc(4)
+            .end_sequence();
+        expected.push((0x2000, 0, false));
+        expected.push((0x2008, 0, true));
+
+        // Tombstone after valid row and advance op_index.
+        let section = section
+            .set_address_and_copy(0x3000)
+            .advance_pc(4)
+            .set_address_and_copy(!0)
+            .advance_pc(4)
+            .end_sequence();
+        expected.push((0x3000, 0, false));
+        expected.push((0x3008, 0, true));
+
+        let buf = section.get_contents().unwrap();
+        let mut program = make_test_program(EndianSlice::new(&buf, LittleEndian));
+        program.header.line_encoding.minimum_instruction_length = 4;
+        program
+            .header
+            .line_encoding
+            .maximum_operations_per_instruction = 4;
+
+        let mut rows = program.clone().rows();
+        let mut result = Vec::new();
+        while let Some((_, row)) = rows.next_row().unwrap() {
+            result.push((row.address(), row.op_index(), row.end_sequence()));
+        }
+        assert_eq!(result, expected);
     }
 }

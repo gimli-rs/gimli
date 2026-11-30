@@ -1183,6 +1183,8 @@ mod convert {
         /// If `self.address` is set, then it is returned before `self.from_row`.
         pending: bool,
         address: Option<u64>,
+        /// True if a row has been returned for the current sequence.
+        sequence_started: bool,
     }
 
     impl<'a, R: Reader + 'a> ConvertLineProgram<'a, R> {
@@ -1304,6 +1306,7 @@ mod convert {
                 strings,
                 pending: false,
                 address: None,
+                sequence_started: false,
             })
         }
 
@@ -1397,6 +1400,15 @@ mod convert {
                     continue;
                 }
                 if self.from_row.tombstone() {
+                    if self.from_row.end_sequence() && self.sequence_started {
+                        // Edge case: the end sequence was after a tombstone
+                        // DW_LNE_set_address, but the sequence contains valid rows too.
+                        // Generate the end of sequence row in the same way as
+                        // `LineRows::next_row`.
+                        self.from_row
+                            .advance_instruction(self.from_program.header())?;
+                        return self.convert_pending_row().map(Some);
+                    }
                     // Perform any reset that was required for the tombstone row.
                     // Normally this is done when `read_row` is called again, but for
                     // tombstones we loop immediately.
@@ -1421,9 +1433,11 @@ mod convert {
                     return Err(ConvertError::MissingLineEndSequence);
                 }
                 self.pending = false;
+                self.sequence_started = false;
                 Ok(ConvertLineRow::EndSequence(self.from_row.address()))
             } else {
                 self.pending = false;
+                self.sequence_started = true;
                 Ok(ConvertLineRow::Row(self.convert_row()?))
             }
         }
@@ -1925,10 +1939,41 @@ mod tests {
                         LineInstruction::EndSequence,
                     ]);
 
-                    // Multiple `DW_LNE_set_address` with tombstone.
+                    // Tombstone sequence, nothing expected.
+                    let tombstone = !0u64 >> (64 - address_size * 8);
+                    program.begin_sequence(Some(Address::Constant(tombstone)));
+                    program.generate_row();
+                    program.end_sequence(length);
+
+                    // Tombstone after valid rows.
+                    expected_rows.push(ConvertLineRow::SetAddress(address));
+                    program.begin_sequence(Some(Address::Constant(address)));
+
+                    expected_rows.push(ConvertLineRow::Row(program.row));
+                    sequence_rows.push(program.row);
+                    program.generate_row();
+
+                    program.set_address(Address::Constant(tombstone));
+                    program.generate_row();
+
+                    expected_rows.push(ConvertLineRow::EndSequence(1));
+                    expected_sequences.push(ConvertLineSequence {
+                        start: Some(address),
+                        end: ConvertLineSequenceEnd::Length(1),
+                        rows: core::mem::take(&mut sequence_rows),
+                    });
+                    program.end_sequence(length);
+
+                    expected_instructions.extend_from_slice(&[
+                        LineInstruction::SetAddress(Address::Constant(address)),
+                        LineInstruction::Copy,
+                        LineInstruction::AdvancePc(1),
+                        LineInstruction::EndSequence,
+                    ]);
+
+                    // Tombstone between valid rows.
                     let address1 = 0x12;
                     let address2 = 0x34;
-                    let tombstone = !0u64 >> (64 - address_size * 8);
 
                     expected_rows.push(ConvertLineRow::SetAddress(address1));
                     program.set_address(Address::Constant(address1));
