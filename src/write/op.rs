@@ -287,19 +287,31 @@ impl Expression {
         encoding: Encoding,
         unit_offsets: Option<&UnitOffsets>,
     ) -> Result<()> {
-        // TODO: only calculate offsets if needed?
-        let mut offsets = Vec::with_capacity(self.operations.len());
-        let mut offset = w.len();
-        for operation in &self.operations {
+        let has_branch = self
+            .operations
+            .iter()
+            .any(|operation| matches!(operation, Operation::Skip(_) | Operation::Branch(_)));
+        if has_branch {
+            // Branch and skip operations need the offset of every operation.
+            let mut offsets = Vec::with_capacity(self.operations.len());
+            let mut offset = w.len();
+            for operation in &self.operations {
+                offsets.push(offset);
+                offset += operation.size(encoding, unit_offsets)?;
+            }
             offsets.push(offset);
-            offset += operation.size(encoding, unit_offsets)?;
-        }
-        offsets.push(offset);
-        for (operation, offset) in self.operations.iter().zip(offsets.iter().copied()) {
+            for (operation, offset) in self.operations.iter().zip(offsets.iter().copied()) {
+                debug_assert_eq!(w.len(), offset);
+                operation.write(w, refs.as_deref_mut(), encoding, unit_offsets, &offsets)?;
+            }
             debug_assert_eq!(w.len(), offset);
-            operation.write(w, refs.as_deref_mut(), encoding, unit_offsets, &offsets)?;
+        } else {
+            for operation in &self.operations {
+                let start = w.len();
+                operation.write(w, refs.as_deref_mut(), encoding, unit_offsets, &[])?;
+                debug_assert_eq!(Ok(w.len() - start), operation.size(encoding, unit_offsets));
+            }
         }
-        debug_assert_eq!(w.len(), offset);
         Ok(())
     }
 }
