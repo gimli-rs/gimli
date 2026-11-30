@@ -927,6 +927,26 @@ impl LineRow {
         self.apply_operation_advance(u64::from(operation_advance), header)?;
         Ok(())
     }
+
+    /// Execute a `DW_LNE_set_address` instruction during conversion.
+    ///
+    /// Caller determines which addresses are tombstones.
+    ///
+    /// The address register is set to 0 so that it stores the offset from the most
+    /// recent `DW_LNE_set_address`.
+    #[cfg(feature = "write")]
+    pub(crate) fn set_address_offset(&mut self, tombstone: bool) {
+        self.tombstone = tombstone;
+        if !tombstone {
+            self.address = 0;
+            self.op_index = 0;
+        }
+    }
+
+    #[cfg(feature = "write")]
+    pub(crate) fn tombstone(&self) -> bool {
+        self.tombstone
+    }
 }
 
 /// The type of column that a row is referring to.

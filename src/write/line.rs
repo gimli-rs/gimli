@@ -1067,7 +1067,7 @@ pub use convert::*;
 #[cfg(feature = "read")]
 mod convert {
     use super::*;
-    use crate::read::{self, Reader};
+    use crate::read::{self, Reader, ReaderAddress};
     use crate::write::{self, ConvertError, ConvertResult};
 
     /// The result of [`ConvertLineProgram::read_row`].
@@ -1355,7 +1355,6 @@ mod convert {
             if self.pending {
                 return self.convert_pending_row().map(Some);
             }
-            let mut tombstone = false;
             self.address = None;
             self.from_row.reset(self.from_program.header());
             while let Some(instruction) = self
@@ -1363,18 +1362,19 @@ mod convert {
                 .next_instruction(self.from_program.header())?
             {
                 match instruction {
-                    read::LineInstruction::SetAddress(val) => {
-                        // Use address 0 so that all addresses are offsets.
-                        self.from_row.execute(
-                            read::LineInstruction::SetAddress(0),
-                            &mut self.from_program,
-                        )?;
-                        // Handle tombstones the same way that `from_row.execute` would have.
-                        let tombstone_address =
-                            !0 >> (64 - self.from_program.header().encoding().address_size * 8);
-                        tombstone = val == tombstone_address;
+                    read::LineInstruction::SetAddress(address) => {
+                        // Don't use `from_row.execute` because the address may be a
+                        // relocation key instead of a real address (see `Dwarf::from`).
+                        // Instead, track addresses as offsets from the `DW_LNE_set_address`.
+                        //
+                        // We can detect most tombstones like `from_row.execute` would,
+                        // but we can't treat an address lower than the previous address
+                        // as a tombstone.
+                        let address_size = self.from_program.header().address_size();
+                        let tombstone = address >= u64::min_tombstone(address_size);
+                        self.from_row.set_address_offset(tombstone);
                         if !tombstone {
-                            self.address = Some(val);
+                            self.address = Some(address);
                         }
                         continue;
                     }
@@ -1396,12 +1396,11 @@ mod convert {
                     // This instruction didn't generate a new row.
                     continue;
                 }
-                if tombstone {
+                if self.from_row.tombstone() {
                     // Perform any reset that was required for the tombstone row.
                     // Normally this is done when `read_row` is called again, but for
                     // tombstones we loop immediately.
                     if self.from_row.end_sequence() {
-                        tombstone = false;
                         self.address = None;
                     }
                     self.from_row.reset(self.from_program.header());
@@ -1861,6 +1860,53 @@ mod tests {
                     program.end_sequence(0);
 
                     expected_instructions.extend_from_slice(&[LineInstruction::EndSequence]);
+
+                    // Multiple `DW_LNE_set_address` with address advances.
+                    // Offsets are relative to the most recent `DW_LNE_set_address`.
+                    let address1 = 0x12;
+                    let address2 = 0x100;
+                    let offset1 = 0x30;
+                    let offset2 = 0x30;
+
+                    expected_rows.push(ConvertLineRow::SetAddress(address1));
+                    program.set_address(Address::Constant(address1));
+
+                    program.row().address_offset = offset1;
+                    expected_rows.push(ConvertLineRow::Row(program.row));
+                    sequence_rows.push(program.row);
+                    program.generate_row();
+
+                    expected_rows.push(ConvertLineRow::SetAddress(address2));
+                    expected_sequences.push(ConvertLineSequence {
+                        start: Some(address1),
+                        end: ConvertLineSequenceEnd::Address(address2),
+                        rows: core::mem::take(&mut sequence_rows),
+                    });
+                    program.set_address(Address::Constant(address2));
+
+                    program.row().address_offset = offset2;
+                    expected_rows.push(ConvertLineRow::Row(program.row));
+                    sequence_rows.push(program.row);
+                    program.generate_row();
+
+                    expected_rows.push(ConvertLineRow::EndSequence(length));
+                    expected_sequences.push(ConvertLineSequence {
+                        start: Some(address2),
+                        end: ConvertLineSequenceEnd::Length(length),
+                        rows: core::mem::take(&mut sequence_rows),
+                    });
+                    program.end_sequence(length);
+
+                    expected_instructions.extend_from_slice(&[
+                        LineInstruction::SetAddress(Address::Constant(address1)),
+                        LineInstruction::AdvancePc(offset1),
+                        LineInstruction::Copy,
+                        LineInstruction::SetAddress(Address::Constant(address2)),
+                        LineInstruction::AdvancePc(offset2),
+                        LineInstruction::Copy,
+                        LineInstruction::AdvancePc(length - offset2),
+                        LineInstruction::EndSequence,
+                    ]);
 
                     // Multiple `DW_LNE_set_address` with tombstone.
                     let address1 = 0x12;
