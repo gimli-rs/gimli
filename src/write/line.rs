@@ -1088,20 +1088,6 @@ mod convert {
         Address(u64),
     }
 
-    /// The next action to take in the conversion of a line number program.
-    #[derive(Debug)]
-    enum ConvertLineState {
-        /// Read and evaluate instructions for the next row.
-        ReadRow,
-        /// Return `self.address` then switch to `ConvertRow`.
-        SetAddress,
-        /// Convert `self.from_row` to a `LineRow`.
-        ///
-        /// If this state occurred after a `SetAddress`, `self.address` is still the
-        /// address that was set.
-        ConvertRow,
-    }
-
     /// The state for the conversion of a line number program.
     ///
     /// After calling [`Dwarf::read_line_program`](crate::write::Dwarf::read_line_program),
@@ -1172,8 +1158,11 @@ mod convert {
         line_strings: &'a mut write::LineStringTable,
         #[allow(unused)] // May need LineString::StringRef in future.
         strings: &'a mut write::StringTable,
+        /// True if `self.from_row` has been read but not returned yet.
+        ///
+        /// If `self.address` is set, then it is returned before `self.from_row`.
+        pending: bool,
         address: Option<u64>,
-        state: ConvertLineState,
     }
 
     impl<'a, R: Reader + 'a> ConvertLineProgram<'a, R> {
@@ -1293,8 +1282,8 @@ mod convert {
                 program,
                 line_strings,
                 strings,
+                pending: false,
                 address: None,
-                state: ConvertLineState::ReadRow,
             })
         }
 
@@ -1343,20 +1332,8 @@ mod convert {
         ///
         /// See [`ConvertLineProgram`] for an example of how to add the row to the converted program.
         pub fn read_row(&mut self) -> ConvertResult<Option<ConvertLineRow>> {
-            match self.state {
-                ConvertLineState::ReadRow => {}
-                ConvertLineState::SetAddress => {
-                    if let Some(address) = self.address.take() {
-                        self.state = ConvertLineState::ConvertRow;
-                        return Ok(Some(ConvertLineRow::SetAddress(address)));
-                    }
-                    self.state = ConvertLineState::ReadRow;
-                    return Ok(Some(ConvertLineRow::Row(self.convert_row()?)));
-                }
-                ConvertLineState::ConvertRow => {
-                    self.state = ConvertLineState::ReadRow;
-                    return Ok(Some(ConvertLineRow::Row(self.convert_row()?)));
-                }
+            if self.pending {
+                return self.convert_pending_row().map(Some);
             }
             let mut tombstone = false;
             self.address = None;
@@ -1413,15 +1390,19 @@ mod convert {
                 if self.from_row.end_sequence() {
                     return Ok(Some(ConvertLineRow::EndSequence(self.from_row.address())));
                 }
-                if let Some(address) = self.address.take() {
-                    self.state = ConvertLineState::ConvertRow;
-                    return Ok(Some(ConvertLineRow::SetAddress(address)));
-                } else {
-                    self.state = ConvertLineState::ReadRow;
-                    return Ok(Some(ConvertLineRow::Row(self.convert_row()?)));
-                }
+                return self.convert_pending_row().map(Some);
             }
             Ok(None)
+        }
+
+        fn convert_pending_row(&mut self) -> ConvertResult<ConvertLineRow> {
+            if let Some(address) = self.address.take() {
+                self.pending = true;
+                Ok(ConvertLineRow::SetAddress(address))
+            } else {
+                self.pending = false;
+                Ok(ConvertLineRow::Row(self.convert_row()?))
+            }
         }
 
         fn convert_row(&self) -> ConvertResult<LineRow> {
@@ -1483,20 +1464,12 @@ mod convert {
         pub fn read_sequence(&mut self) -> ConvertResult<Option<ConvertLineSequence>> {
             let mut start = None;
             let mut rows = Vec::new();
-            match self.state {
-                ConvertLineState::ReadRow => {}
-                ConvertLineState::SetAddress | ConvertLineState::ConvertRow => {
-                    start = self.address;
-                    rows.push(self.convert_row()?);
-                    self.state = ConvertLineState::ReadRow;
-                }
-            }
             while let Some(row) = self.read_row()? {
                 match row {
                     ConvertLineRow::SetAddress(address) => {
                         if !rows.is_empty() {
+                            // `address` is still pending.
                             self.address = Some(address);
-                            self.state = ConvertLineState::SetAddress;
                             return Ok(Some(ConvertLineSequence {
                                 start,
                                 end: ConvertLineSequenceEnd::Address(address),
