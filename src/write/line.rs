@@ -345,6 +345,11 @@ impl LineProgram {
 
     /// Set the address for the next row.
     ///
+    /// This emits a `DW_LNE_set_address` instruction, which sets the `address`
+    /// register and resets the `op_index` register to 0. The `address_offset` and
+    /// `op_index` of the current row are reset to 0, and the `address_offset` of
+    /// subsequent rows is an offset from this address.
+    ///
     /// This begins a sequence if one has not already begun.
     ///
     /// This does not begin a new sequence if one has already begun. Hence, the caller must
@@ -352,6 +357,11 @@ impl LineProgram {
     pub fn set_address(&mut self, address: Address) {
         self.in_sequence = true;
         self.instructions.push(LineInstruction::SetAddress(address));
+        // `DW_LNE_set_address` sets the address and resets the op_index.
+        self.prev_row.address_offset = 0;
+        self.prev_row.op_index = 0;
+        self.row.address_offset = 0;
+        self.row.op_index = 0;
     }
 
     /// End the sequence, and reset the row to its default values.
@@ -720,7 +730,8 @@ impl LineProgram {
 /// A row in the line number table that corresponds to a machine instruction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LineRow {
-    /// The offset of the instruction from the start address of the sequence.
+    /// The offset of the instruction from the start address of the sequence,
+    /// or from the address of the most recent [`LineProgram::set_address`].
     pub address_offset: u64,
     /// The index of an operation within a VLIW instruction.
     ///
@@ -2371,6 +2382,74 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_line_set_address() {
+        let dir1 = &b"dir1"[..];
+        let file1 = &b"file1"[..];
+
+        let encoding = Encoding {
+            format: Format::Dwarf32,
+            version: 4,
+            address_size: 8,
+        };
+        let line_encoding = LineEncoding {
+            maximum_operations_per_instruction: 4,
+            ..LineEncoding::default()
+        };
+        let mut program = LineProgram::new(
+            encoding,
+            line_encoding,
+            LineString::String(dir1.to_vec()),
+            None,
+            LineString::String(file1.to_vec()),
+            None,
+        );
+
+        program.begin_sequence(Some(Address::Constant(0x1000)));
+        program.row().address_offset = 0x10;
+        program.row().op_index = 2;
+        program.generate_row();
+
+        program.row().address_offset = 0x20;
+        program.row().op_index = 3;
+        // Subsequest offsets are relative to this address.
+        program.set_address(Address::Constant(0x2000));
+        program.row().address_offset = 0x30;
+        program.row().op_index = 1;
+        program.generate_row();
+        program.end_sequence(0x40);
+
+        let mut unit = Unit::new(encoding, program);
+        let root = unit.get_mut(unit.root());
+        root.set(constants::DW_AT_stmt_list, AttributeValue::LineProgramRef);
+        let mut dwarf = Dwarf::new();
+        dwarf.units.add(unit);
+        let mut sections = Sections::new(EndianVec::new(LittleEndian));
+        dwarf.write(&mut sections).unwrap();
+
+        let read_dwarf = sections.read(LittleEndian);
+        let read_unit_header = read_dwarf.units().next().unwrap().unwrap();
+        let read_unit = read_dwarf.unit(read_unit_header).unwrap();
+        let read_program = read_unit.line_program.unwrap();
+        let mut rows = read_program.rows();
+
+        let row = rows.next_row().unwrap().unwrap().1;
+        assert_eq!(row.address(), 0x1010);
+        assert_eq!(row.op_index(), 2);
+        assert!(!row.end_sequence());
+
+        let row = rows.next_row().unwrap().unwrap().1;
+        assert_eq!(row.address(), 0x2030);
+        assert_eq!(row.op_index(), 1);
+        assert!(!row.end_sequence());
+
+        let row = rows.next_row().unwrap().unwrap().1;
+        assert_eq!(row.address(), 0x2040);
+        assert!(row.end_sequence());
+
+        assert!(rows.next_row().unwrap().is_none());
     }
 
     // Test that the address/line advance is correct. We don't test for optimality.
