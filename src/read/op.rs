@@ -1188,9 +1188,9 @@ pub struct Evaluation<R: Reader, S: EvaluationStorage<R> = StoreOnHeap> {
 impl<R: Reader> Evaluation<R> {
     /// Create a new DWARF expression evaluator.
     ///
-    /// The new evaluator is created without an initial value and without
-    /// an object address. This sets a large default limit for the number of iterations;
-    /// use [`Evaluation::set_max_iterations`] to change it.
+    /// The new evaluator is created without an initial value, without
+    /// an object address, and with a large default maximum number of
+    /// iterations.
     pub fn new(bytecode: R, encoding: Encoding) -> Self {
         Self::new_in(bytecode, encoding)
     }
@@ -1212,9 +1212,9 @@ impl<R: Reader> Evaluation<R> {
 impl<R: Reader, S: EvaluationStorage<R>> Evaluation<R, S> {
     /// Create a new DWARF expression evaluator.
     ///
-    /// The new evaluator is created without an initial value and without
-    /// an object address. This sets a large default limit for the number of iterations;
-    /// use [`Evaluation::set_max_iterations`] to change it.
+    /// The new evaluator is created without an initial value, without
+    /// an object address, and with a large default maximum number of
+    /// iterations.
     pub fn new_in(bytecode: R, encoding: Encoding) -> Self {
         let pc = bytecode.clone();
         Evaluation {
@@ -1271,10 +1271,14 @@ impl<R: Reader, S: EvaluationStorage<R>> Evaluation<R, S> {
     /// An iteration corresponds approximately to the evaluation of a
     /// single operation in an expression ("approximately" because the
     /// implementation may allow two such operations in some cases).
-    /// This limit is used to avoid denial of service attacks by bad DWARF bytecode.
-    /// The default limit is intended to be large enough for legitimate expressions;
-    /// this method can raise or lower that limit.
-    /// If evaluation has already started, this sets the remaining iteration budget.
+    ///
+    /// This limit is used to avoid denial of service attacks by bad
+    /// DWARF bytecode.  The default limit is intended to be large
+    /// enough for legitimate expressions; this method can raise or
+    /// lower that limit.
+    ///
+    /// If evaluation has already started, this sets the remaining
+    /// iteration budget.
     pub fn set_max_iterations(&mut self, value: u32) {
         self.remaining_iterations = value;
     }
