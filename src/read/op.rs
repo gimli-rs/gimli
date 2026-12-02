@@ -1109,6 +1109,9 @@ impl<R: Reader> EvaluationStorage<R> for StoreOnHeap {
     type Result = Vec<Piece<R>>;
 }
 
+/// Default limit on expression evaluation iterations.
+const DEFAULT_MAX_ITERATIONS: u32 = 100_000;
+
 /// A DWARF expression evaluator.
 ///
 /// # Usage
@@ -1159,8 +1162,7 @@ pub struct Evaluation<R: Reader, S: EvaluationStorage<R> = StoreOnHeap> {
     bytecode: R,
     encoding: Encoding,
     object_address: Option<u64>,
-    max_iterations: Option<u32>,
-    iteration: u32,
+    remaining_iterations: u32,
     state: EvaluationState<R>,
 
     // Stack operations are done on word-sized values.  We do all
@@ -1187,7 +1189,8 @@ impl<R: Reader> Evaluation<R> {
     /// Create a new DWARF expression evaluator.
     ///
     /// The new evaluator is created without an initial value, without
-    /// an object address, and without a maximum number of iterations.
+    /// an object address, and with a large default maximum number of
+    /// iterations.
     pub fn new(bytecode: R, encoding: Encoding) -> Self {
         Self::new_in(bytecode, encoding)
     }
@@ -1210,15 +1213,15 @@ impl<R: Reader, S: EvaluationStorage<R>> Evaluation<R, S> {
     /// Create a new DWARF expression evaluator.
     ///
     /// The new evaluator is created without an initial value, without
-    /// an object address, and without a maximum number of iterations.
+    /// an object address, and with a large default maximum number of
+    /// iterations.
     pub fn new_in(bytecode: R, encoding: Encoding) -> Self {
         let pc = bytecode.clone();
         Evaluation {
             bytecode,
             encoding,
             object_address: None,
-            max_iterations: None,
-            iteration: 0,
+            remaining_iterations: DEFAULT_MAX_ITERATIONS,
             state: EvaluationState::Start(None),
             addr_mask: if encoding.address_size == 8 {
                 !0u64
@@ -1268,11 +1271,16 @@ impl<R: Reader, S: EvaluationStorage<R>> Evaluation<R, S> {
     /// An iteration corresponds approximately to the evaluation of a
     /// single operation in an expression ("approximately" because the
     /// implementation may allow two such operations in some cases).
-    /// The default is not to have a maximum; once set, it's not
-    /// possible to go back to this default state.  This value can be
-    /// set to avoid denial of service attacks by bad DWARF bytecode.
+    ///
+    /// This limit is used to avoid denial of service attacks by bad
+    /// DWARF bytecode.  The default limit is intended to be large
+    /// enough for legitimate expressions; this method can raise or
+    /// lower that limit.
+    ///
+    /// If evaluation has already started, this sets the remaining
+    /// iteration budget.
     pub fn set_max_iterations(&mut self, value: u32) {
-        self.max_iterations = Some(value);
+        self.remaining_iterations = value;
     }
 
     fn pop(&mut self) -> Result<Value> {
@@ -2025,12 +2033,10 @@ impl<R: Reader, S: EvaluationStorage<R>> Evaluation<R, S> {
 
     fn evaluate_internal(&mut self) -> Result<EvaluationResult<R>> {
         while !self.end_of_expression() {
-            self.iteration += 1;
-            if let Some(max_iterations) = self.max_iterations
-                && self.iteration > max_iterations
-            {
+            if self.remaining_iterations == 0 {
                 return Err(Error::TooManyIterations);
             }
+            self.remaining_iterations -= 1;
 
             let op_result = self.evaluate_one_operation()?;
             match op_result {
@@ -4188,6 +4194,57 @@ mod tests {
             None,
             Some(150),
             |_, _| panic!(),
+        );
+    }
+
+    #[test]
+    fn test_eval_default_iteration_limit() {
+        // A backward jump must terminate even when the caller sets no limit.
+        let bytes = [constants::DW_OP_skip.0, 0xfd, 0xff];
+        let mut eval = Evaluation::new(EndianSlice::new(&bytes, LittleEndian), encoding4());
+        assert_eq!(eval.evaluate(), Err(Error::TooManyIterations));
+    }
+
+    #[test]
+    fn test_eval_zero_iteration_limit() {
+        let bytes = [constants::DW_OP_lit0.0];
+        let mut eval = Evaluation::new(EndianSlice::new(&bytes, LittleEndian), encoding4());
+        eval.set_max_iterations(0);
+        assert_eq!(eval.evaluate(), Err(Error::TooManyIterations));
+    }
+
+    #[test]
+    fn test_eval_exact_iteration_limit() {
+        // Finishing the expression on the last allowed iteration succeeds.
+        let bytes = [constants::DW_OP_lit0.0];
+        let mut eval = Evaluation::new(EndianSlice::new(&bytes, LittleEndian), encoding4());
+        eval.set_max_iterations(1);
+        assert_eq!(eval.evaluate(), Ok(EvaluationResult::Complete));
+        assert_eq!(eval.remaining_iterations, 0);
+    }
+
+    #[test]
+    fn test_eval_u32_max_iteration_limit() {
+        let bytes = [constants::DW_OP_lit0.0];
+        let mut eval = Evaluation::new(EndianSlice::new(&bytes, LittleEndian), encoding4());
+        eval.set_max_iterations(u32::MAX);
+        assert_eq!(eval.evaluate(), Ok(EvaluationResult::Complete));
+        assert_eq!(eval.remaining_iterations, u32::MAX - 1);
+    }
+
+    #[test]
+    fn test_eval_iteration_limit_across_resume() {
+        // Resuming after a register request must not reset the iteration budget.
+        let bytes = [constants::DW_OP_breg0.0, 0, constants::DW_OP_lit1.0];
+        let mut eval = Evaluation::new(EndianSlice::new(&bytes, LittleEndian), encoding4());
+        eval.set_max_iterations(1);
+        assert!(matches!(
+            eval.evaluate(),
+            Ok(EvaluationResult::RequiresRegister { .. })
+        ));
+        assert_eq!(
+            eval.resume_with_register(Value::Generic(0)),
+            Err(Error::TooManyIterations)
         );
     }
 
