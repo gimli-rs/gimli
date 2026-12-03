@@ -388,7 +388,7 @@ impl LineProgram {
     /// # Panics
     ///
     /// Panics in debug builds if the `address_offset` of the end of the sequence is
-    /// before the `address_offset` and `op_index` of the previous row.
+    /// before the `address_offset` of the previous row.
     pub fn end_sequence(&mut self, address_offset: u64) {
         self.in_sequence = false;
         self.row.address_offset = address_offset;
@@ -422,9 +422,16 @@ impl LineProgram {
     ///
     /// This begins a sequence if one has not already begun.
     ///
+    /// Address/operation advances wrap on overflow, and may result in semantically
+    /// invalid output. This won't happen for realistic inputs, and requires that
+    /// `(delta address_offset) / minimum_instruction_length * maximum_operations_per_instruction`
+    /// does not overflow a `u64`.
+    ///
     /// # Panics
     ///
-    /// Panics if the address_offset decreases.
+    /// Panics in debug builds if the `address_offset` decreases.
+    ///
+    /// Panics in debug builds if `op_index` >= `maximum_operations_per_instruction`.
     pub fn generate_row(&mut self) {
         self.in_sequence = true;
         // Output fields that are reset on every row.
@@ -527,21 +534,35 @@ impl LineProgram {
     /// operation advance to account for this.
     fn op_advance(&mut self) -> u64 {
         debug_assert!(self.row.address_offset >= self.prev_row.address_offset);
-        let mut address_advance = self.row.address_offset - self.prev_row.address_offset;
+        debug_assert!(
+            self.row.op_index < self.line_encoding.maximum_operations_per_instruction.into(),
+        );
+        let mut address_advance = self
+            .row
+            .address_offset
+            .wrapping_sub(self.prev_row.address_offset);
         let mut prev_op_index = self.prev_row.op_index;
+        let mut remainder = 0;
         let minimum_instruction_length = u64::from(self.line_encoding.minimum_instruction_length);
         if minimum_instruction_length != 1 {
-            let remainder = address_advance % minimum_instruction_length;
+            remainder = address_advance % minimum_instruction_length;
             address_advance /= minimum_instruction_length;
-            if remainder != 0 {
-                self.instructions
-                    .push(LineInstruction::FixedAddPc(remainder as u16));
-                prev_op_index = 0;
-            }
         }
-        address_advance * u64::from(self.line_encoding.maximum_operations_per_instruction)
-            + self.row.op_index
-            - prev_op_index
+        if remainder != 0 || (address_advance == 0 && self.row.op_index < prev_op_index) {
+            // This is a hack to solve two problems that are arguably invalid input
+            // but which theoretically can occur during convert:
+            // - address_advance is not a multiple of minimum_instruction_length
+            // - op_index decreased without advancing address
+            // Both of these should only happen due to a `DW_LNS_fixed_advance_pc` in
+            // the input, so it's fine to solve the problem the same way in the output.
+            self.instructions
+                .push(LineInstruction::FixedAddPc(remainder as u16));
+            prev_op_index = 0;
+        }
+        address_advance
+            .wrapping_mul(self.line_encoding.maximum_operations_per_instruction.into())
+            .wrapping_add(self.row.op_index)
+            .wrapping_sub(prev_op_index)
     }
 
     /// Returns true if the line number program has no instructions.
@@ -764,6 +785,9 @@ pub struct LineRow {
     ///
     /// The index of the first operation is 0.
     /// Set to 0 for non-VLIW instructions.
+    ///
+    /// Must be less than `LineEncoding::maximum_operations_per_instruction`.
+    /// This is checked by a debug assertion in [`LineProgram::generate_row`].
     pub op_index: u64,
 
     /// The source file corresponding to the instruction.
@@ -1375,7 +1399,14 @@ mod convert {
 
         /// Read the next row from the source program.
         ///
-        /// See [`ConvertLineProgram`] for an example of how to add the row to the converted program.
+        /// See [`ConvertLineProgram`] for an example of how to add the row to
+        /// the converted program.
+        ///
+        /// The returned row may not satisfy the requirements of
+        /// [`LineProgram::generate_row`], so the caller must check these. Currently
+        /// this can only happen for VLIW encodings: [`LineRow::op_index`] may not
+        /// satisfy [`LineEncoding::maximum_operations_per_instruction`] if the caller
+        /// chose an encoding that differs from the input.
         pub fn read_row(&mut self) -> ConvertResult<Option<ConvertLineRow>> {
             if self.pending {
                 return self.convert_pending_row().map(Some);
@@ -1500,6 +1531,10 @@ mod convert {
         /// This will read rows in the sequence up to either the end of the sequence,
         /// or the next `DW_LNE_set_address` instruction.
         ///
+        /// As for [`ConvertLineProgram::read_row`], the returned rows may not
+        /// satisfy the requirements of [`LineProgram::generate_row`] and
+        /// [`LineProgram::end_sequence`], so the caller must check these.
+        ///
         /// ## Example Usage
         ///
         /// ```rust,no_run
@@ -1556,6 +1591,10 @@ mod convert {
         }
 
         /// Call [`LineProgram::begin_sequence`] for the converted program.
+        ///
+        /// # Panics
+        ///
+        /// Has the same panics as [`LineProgram::begin_sequence`].
         pub fn begin_sequence(&mut self, address: Option<Address>) {
             self.program.begin_sequence(address);
         }
@@ -1566,6 +1605,10 @@ mod convert {
         }
 
         /// Call [`LineProgram::end_sequence`] for the converted program.
+        ///
+        /// # Panics
+        ///
+        /// Has the same panics as [`LineProgram::end_sequence`].
         pub fn end_sequence(&mut self, address_offset: u64) {
             self.program.end_sequence(address_offset);
         }
@@ -1576,6 +1619,10 @@ mod convert {
         }
 
         /// Set the next row and call [`LineProgram::generate_row`] for the converted program.
+        ///
+        /// # Panics
+        ///
+        /// Has the same panics as [`LineProgram::generate_row`].
         pub fn generate_row(&mut self, row: LineRow) {
             *self.program.row() = row;
             self.program.generate_row();
@@ -1607,9 +1654,23 @@ mod convert {
                         self.set_address(address);
                     }
                     ConvertLineRow::Row(row) => {
+                        // `generate_row` expects `address_offset` to not decrease.
+                        if row.address_offset < self.program.prev_row.address_offset {
+                            // TODO(breaking): better error
+                            return Err(ConvertError::InvalidAddress);
+                        }
+                        // `generate_row` expects valid `op_index`.
+                        let encoding = self.program.line_encoding;
+                        if row.op_index >= u64::from(encoding.maximum_operations_per_instruction) {
+                            return Err(ConvertError::InvalidLineBase);
+                        }
                         self.generate_row(row);
                     }
                     ConvertLineRow::EndSequence(length) => {
+                        if length < self.program.prev_row.address_offset {
+                            // TODO(breaking): better error
+                            return Err(ConvertError::InvalidAddress);
+                        }
                         self.end_sequence(length);
                     }
                 }
