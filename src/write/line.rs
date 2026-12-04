@@ -1321,8 +1321,12 @@ mod convert {
             }
 
             for from_attr in from_header.include_directories() {
-                let from_dir =
-                    Self::convert_string(from_attr.clone(), from_dwarf, encoding, line_strings)?;
+                let from_dir = Self::convert_header_string(
+                    from_attr.clone(),
+                    from_dwarf,
+                    encoding,
+                    line_strings,
+                )?;
                 dirs.push(program.add_directory(from_dir));
             }
 
@@ -1366,6 +1370,21 @@ mod convert {
             Ok(LineString::new(r.to_slice()?, encoding, line_strings))
         }
 
+        fn convert_header_string(
+            from_attr: read::AttributeValue<R>,
+            from_dwarf: &read::Dwarf<R>,
+            encoding: Encoding,
+            line_strings: &mut write::LineStringTable,
+        ) -> ConvertResult<LineString> {
+            let s = Self::convert_string(from_attr, from_dwarf, encoding, line_strings)?;
+            // File/directory strings in the header can't be empty for version <= 4.
+            if encoding.version <= 4 && matches!(&s, LineString::String(val) if val.is_empty()) {
+                // TODO(breaking): better error
+                return Err(ConvertError::UnsupportedLineStringForm);
+            }
+            Ok(s)
+        }
+
         fn convert_file(
             from_file: &read::FileEntry<R>,
             from_dwarf: &read::Dwarf<R>,
@@ -1373,8 +1392,12 @@ mod convert {
             encoding: Encoding,
             line_strings: &mut write::LineStringTable,
         ) -> ConvertResult<(LineString, DirectoryId, Option<FileInfo>)> {
-            let from_name =
-                Self::convert_string(from_file.path_name(), from_dwarf, encoding, line_strings)?;
+            let from_name = Self::convert_header_string(
+                from_file.path_name(),
+                from_dwarf,
+                encoding,
+                line_strings,
+            )?;
             let from_dir = from_file.directory_index();
             if from_dir >= dirs.len() as u64 {
                 return Err(ConvertError::InvalidDirectoryIndex);
@@ -2978,6 +3001,81 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_convert_header_string() {
+        let convert = |dir_name: &[u8], file_name: &[u8]| {
+            let encoding = Encoding {
+                format: Format::Dwarf32,
+                version: 5,
+                address_size: 8,
+            };
+            let mut program = LineProgram::new(
+                encoding,
+                LineEncoding::default(),
+                LineString::String(b"working".to_vec()),
+                None,
+                LineString::String(b"source".to_vec()),
+                None,
+            );
+            let dir_id = program.add_directory(LineString::String(dir_name.to_vec()));
+            let file_id = program.add_file(LineString::String(file_name.to_vec()), dir_id, None);
+            program.begin_sequence(Some(Address::Constant(0x1000)));
+            program.row().file = file_id;
+            program.row().line = 1;
+            program.generate_row();
+            program.end_sequence(20);
+
+            let mut unit = Unit::new(encoding, program);
+            let root = unit.get_mut(unit.root());
+            root.set(constants::DW_AT_stmt_list, AttributeValue::LineProgramRef);
+            let mut dwarf = Dwarf::new();
+            dwarf.units.add(unit);
+            let mut sections = Sections::new(EndianVec::new(LittleEndian));
+            dwarf.write(&mut sections).unwrap();
+
+            let read_dwarf = sections.read(LittleEndian);
+            let read_unit_header = read_dwarf.units().next().unwrap().unwrap();
+            let read_unit = read_dwarf.unit(read_unit_header).unwrap();
+            let read_program = read_unit.line_program.unwrap();
+
+            // Converting to version 5 succeeds.
+            let mut convert_line_strings = LineStringTable::default();
+            let mut convert_strings = StringTable::default();
+            ConvertLineProgram::new(
+                &read_dwarf,
+                read_program.clone(),
+                None,
+                None,
+                None,
+                &mut convert_line_strings,
+                &mut convert_strings,
+            )
+            .unwrap();
+
+            // Converting to version 4 fails.
+            let mut convert_line_strings = LineStringTable::default();
+            let mut convert_strings = StringTable::default();
+            let result = ConvertLineProgram::new(
+                &read_dwarf,
+                read_program,
+                None,
+                Some(Encoding {
+                    version: 4,
+                    ..encoding
+                }),
+                None,
+                &mut convert_line_strings,
+                &mut convert_strings,
+            );
+            assert_eq!(
+                result.err(),
+                Some(crate::write::ConvertError::UnsupportedLineStringForm)
+            );
+        };
+        convert(b"dir", b"");
+        convert(b"", b"file");
     }
 
     #[test]
