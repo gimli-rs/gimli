@@ -210,6 +210,8 @@ pub enum Error {
     UnexpectedBaseAddress,
     /// Range or location entry is an offset pair, but base address is not set.
     MissingBaseAddress,
+    /// Expressions are nested too deeply.
+    ExpressionTooDeeplyNested,
 }
 
 impl fmt::Display for Error {
@@ -275,6 +277,7 @@ impl fmt::Display for Error {
                     "Range or location entry is an offset pair, but base address is not set."
                 )
             }
+            Error::ExpressionTooDeeplyNested => write!(f, "Expressions are nested too deeply."),
         }
     }
 }

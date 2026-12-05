@@ -887,6 +887,12 @@ pub(crate) mod convert {
     use crate::read::{self, Reader};
     use crate::write::{ConvertDebugInfoRef, ConvertError, ConvertResult};
 
+    /// The maximum nesting depth of `DW_OP_entry_value` operations that is converted.
+    ///
+    /// Conversion of a nested expression recurses, so the depth of the input must be
+    /// limited to keep the stack usage bounded.
+    const MAX_EXPRESSION_DEPTH: usize = 64;
+
     impl Expression {
         /// Create an expression from the input expression.
         pub(crate) fn from<R: Reader<Offset = usize>>(
@@ -896,6 +902,20 @@ pub(crate) mod convert {
             convert_address: &dyn Fn(u64) -> Option<Address>,
             refs: &dyn ConvertDebugInfoRef,
         ) -> ConvertResult<Expression> {
+            Expression::from_depth(from_expression, encoding, unit, convert_address, refs, 0)
+        }
+
+        fn from_depth<R: Reader<Offset = usize>>(
+            from_expression: read::Expression<R>,
+            encoding: Encoding,
+            unit: Option<read::UnitRef<'_, R>>,
+            convert_address: &dyn Fn(u64) -> Option<Address>,
+            refs: &dyn ConvertDebugInfoRef,
+            depth: usize,
+        ) -> ConvertResult<Expression> {
+            if depth > MAX_EXPRESSION_DEPTH {
+                return Err(ConvertError::Write(Error::ExpressionTooDeeplyNested));
+            }
             // Calculate offsets for use in branch/skip operations.
             let mut offsets = Vec::new();
             let mut offset = 0;
@@ -1025,12 +1045,13 @@ pub(crate) mod convert {
                         Operation::ImplicitPointer { entry, byte_offset }
                     }
                     read::Operation::EntryValue { expression } => {
-                        let expression = Expression::from(
+                        let expression = Expression::from_depth(
                             read::Expression(expression),
                             encoding,
                             unit,
                             convert_address,
                             refs,
+                            depth + 1,
                         )?;
                         Operation::EntryValue(expression)
                     }
