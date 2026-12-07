@@ -1733,13 +1733,7 @@ impl<R: Reader, S: EvaluationStorage<R>> Evaluation<R, S> {
             EvaluationState::Waiting(_) => panic!(),
         };
 
-        match self.evaluate_internal() {
-            Ok(r) => Ok(r),
-            Err(e) => {
-                self.state = EvaluationState::Error(e);
-                Err(e)
-            }
-        }
+        self.evaluate_internal()
     }
 
     /// Resume the `Evaluation` with the provided memory `value`.  This will apply
@@ -1753,7 +1747,7 @@ impl<R: Reader, S: EvaluationStorage<R>> Evaluation<R, S> {
         match self.state {
             EvaluationState::Error(err) => return Err(err),
             EvaluationState::Waiting(EvaluationWaiting::Memory) => {
-                self.push(value)?;
+                self.push(value).map_err(|e| self.set_error(e))?;
             }
             _ => panic!(
                 "Called `Evaluation::resume_with_memory` without a preceding `EvaluationResult::RequiresMemory`"
@@ -1776,7 +1770,7 @@ impl<R: Reader, S: EvaluationStorage<R>> Evaluation<R, S> {
             EvaluationState::Waiting(EvaluationWaiting::Register { offset }) => {
                 let offset = Value::from_u64(value.value_type(), offset as u64)?;
                 let value = value.add(offset, self.addr_mask)?;
-                self.push(value)?;
+                self.push(value).map_err(|e| self.set_error(e))?;
             }
             _ => panic!(
                 "Called `Evaluation::resume_with_register` without a preceding `EvaluationResult::RequiresRegister`"
@@ -1799,7 +1793,7 @@ impl<R: Reader, S: EvaluationStorage<R>> Evaluation<R, S> {
         match self.state {
             EvaluationState::Error(err) => return Err(err),
             EvaluationState::Waiting(EvaluationWaiting::WasmValue) => {
-                self.push(value)?;
+                self.push(value).map_err(|e| self.set_error(e))?;
             }
             _ => panic!(
                 "Called `Evaluation::resume_with_wasm_value` without a preceding `EvaluationResult::RequiresWasmLocal`, `RequiresWasmGlobal`, or `RequiresWasmStack`"
@@ -1820,7 +1814,8 @@ impl<R: Reader, S: EvaluationStorage<R>> Evaluation<R, S> {
         match self.state {
             EvaluationState::Error(err) => return Err(err),
             EvaluationState::Waiting(EvaluationWaiting::FrameBase { offset }) => {
-                self.push(Value::Generic(frame_base.wrapping_add(offset as u64)))?;
+                self.push(Value::Generic(frame_base.wrapping_add(offset as u64)))
+                    .map_err(|e| self.set_error(e))?;
             }
             _ => panic!(
                 "Called `Evaluation::resume_with_frame_base` without a preceding `EvaluationResult::RequiresFrameBase`"
@@ -1841,7 +1836,8 @@ impl<R: Reader, S: EvaluationStorage<R>> Evaluation<R, S> {
         match self.state {
             EvaluationState::Error(err) => return Err(err),
             EvaluationState::Waiting(EvaluationWaiting::Tls) => {
-                self.push(Value::Generic(value))?;
+                self.push(Value::Generic(value))
+                    .map_err(|e| self.set_error(e))?;
             }
             _ => panic!(
                 "Called `Evaluation::resume_with_tls` without a preceding `EvaluationResult::RequiresTls`"
@@ -1862,7 +1858,8 @@ impl<R: Reader, S: EvaluationStorage<R>> Evaluation<R, S> {
         match self.state {
             EvaluationState::Error(err) => return Err(err),
             EvaluationState::Waiting(EvaluationWaiting::Cfa) => {
-                self.push(Value::Generic(cfa))?;
+                self.push(Value::Generic(cfa))
+                    .map_err(|e| self.set_error(e))?;
             }
             _ => panic!(
                 "Called `Evaluation::resume_with_call_frame_cfa` without a preceding `EvaluationResult::RequiresCallFrameCfa`"
@@ -1889,7 +1886,7 @@ impl<R: Reader, S: EvaluationStorage<R>> Evaluation<R, S> {
                     mem::swap(&mut bytes, &mut self.bytecode);
                     self.expression_stack
                         .try_push((pc, bytes))
-                        .map_err(|_| Error::StackFull)?;
+                        .map_err(|_| self.set_error(Error::StackFull))?;
                 }
             }
             _ => panic!(
@@ -1911,7 +1908,7 @@ impl<R: Reader, S: EvaluationStorage<R>> Evaluation<R, S> {
         match self.state {
             EvaluationState::Error(err) => return Err(err),
             EvaluationState::Waiting(EvaluationWaiting::EntryValue) => {
-                self.push(entry_value)?;
+                self.push(entry_value).map_err(|e| self.set_error(e))?;
             }
             _ => panic!(
                 "Called `Evaluation::resume_with_entry_value` without a preceding `EvaluationResult::RequiresEntryValue`"
@@ -1935,7 +1932,8 @@ impl<R: Reader, S: EvaluationStorage<R>> Evaluation<R, S> {
         match self.state {
             EvaluationState::Error(err) => return Err(err),
             EvaluationState::Waiting(EvaluationWaiting::ParameterRef) => {
-                self.push(Value::Generic(parameter_value))?;
+                self.push(Value::Generic(parameter_value))
+                    .map_err(|e| self.set_error(e))?;
             }
             _ => panic!(
                 "Called `Evaluation::resume_with_parameter_ref` without a preceding `EvaluationResult::RequiresParameterRef`"
@@ -1957,7 +1955,8 @@ impl<R: Reader, S: EvaluationStorage<R>> Evaluation<R, S> {
         match self.state {
             EvaluationState::Error(err) => return Err(err),
             EvaluationState::Waiting(EvaluationWaiting::RelocatedAddress) => {
-                self.push(Value::Generic(address))?;
+                self.push(Value::Generic(address))
+                    .map_err(|e| self.set_error(e))?;
             }
             _ => panic!(
                 "Called `Evaluation::resume_with_relocated_address` without a preceding `EvaluationResult::RequiresRelocatedAddress`"
@@ -1979,7 +1978,8 @@ impl<R: Reader, S: EvaluationStorage<R>> Evaluation<R, S> {
         match self.state {
             EvaluationState::Error(err) => return Err(err),
             EvaluationState::Waiting(EvaluationWaiting::IndexedAddress) => {
-                self.push(Value::Generic(address))?;
+                self.push(Value::Generic(address))
+                    .map_err(|e| self.set_error(e))?;
             }
             _ => panic!(
                 "Called `Evaluation::resume_with_indexed_address` without a preceding `EvaluationResult::RequiresIndexedAddress`"
@@ -1997,7 +1997,15 @@ impl<R: Reader, S: EvaluationStorage<R>> Evaluation<R, S> {
     /// # Panics
     /// Panics if this `Evaluation` did not previously stop with `EvaluationResult::RequiresBaseType`.
     pub fn resume_with_base_type(&mut self, base_type: ValueType) -> Result<EvaluationResult<R>> {
-        let value = match self.state {
+        let value = self
+            .base_type_value(base_type)
+            .map_err(|e| self.set_error(e))?;
+        self.push(value).map_err(|e| self.set_error(e))?;
+        self.evaluate_internal()
+    }
+
+    fn base_type_value(&mut self, base_type: ValueType) -> Result<Value> {
+        Ok(match self.state {
             EvaluationState::Error(err) => return Err(err),
             EvaluationState::Waiting(EvaluationWaiting::TypedLiteral { ref value }) => {
                 Value::parse(base_type, value.clone())?
@@ -2013,9 +2021,13 @@ impl<R: Reader, S: EvaluationStorage<R>> Evaluation<R, S> {
             _ => panic!(
                 "Called `Evaluation::resume_with_base_type` without a preceding `EvaluationResult::RequiresBaseType`"
             ),
-        };
-        self.push(value)?;
-        self.evaluate_internal()
+        })
+    }
+
+    /// Record `err` as the state of this evaluation and return it.
+    fn set_error(&mut self, err: Error) -> Error {
+        self.state = EvaluationState::Error(err);
+        err
     }
 
     fn end_of_expression(&mut self) -> bool {
@@ -2032,6 +2044,10 @@ impl<R: Reader, S: EvaluationStorage<R>> Evaluation<R, S> {
     }
 
     fn evaluate_internal(&mut self) -> Result<EvaluationResult<R>> {
+        self.evaluate_loop().map_err(|e| self.set_error(e))
+    }
+
+    fn evaluate_loop(&mut self) -> Result<EvaluationResult<R>> {
         while !self.end_of_expression() {
             if self.remaining_iterations == 0 {
                 return Err(Error::TooManyIterations);
@@ -4245,6 +4261,37 @@ mod tests {
         assert_eq!(
             eval.resume_with_register(Value::Generic(0)),
             Err(Error::TooManyIterations)
+        );
+    }
+
+    #[test]
+    fn test_eval_error_state_after_resume() {
+        // An error returned by a resume method must be remembered, so that
+        // resuming again returns the same error instead of continuing the
+        // evaluation from the middle of the expression.
+        let bytes = [
+            constants::DW_OP_breg0.0,
+            0,
+            constants::DW_OP_drop.0,
+            constants::DW_OP_drop.0,
+            constants::DW_OP_lit1.0,
+        ];
+        let mut eval = Evaluation::new(EndianSlice::new(&bytes, LittleEndian), encoding4());
+        assert!(matches!(
+            eval.evaluate(),
+            Ok(EvaluationResult::RequiresRegister { .. })
+        ));
+        assert_eq!(
+            eval.resume_with_register(Value::Generic(0)),
+            Err(Error::NotEnoughStackItems)
+        );
+        assert!(matches!(
+            eval.state,
+            EvaluationState::Error(Error::NotEnoughStackItems)
+        ));
+        assert_eq!(
+            eval.resume_with_register(Value::Generic(0)),
+            Err(Error::NotEnoughStackItems)
         );
     }
 
