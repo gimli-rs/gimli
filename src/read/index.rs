@@ -238,6 +238,7 @@ impl<R: Reader> UnitIndex<R> {
         let hash2 = ((id >> 32) & mask) | 1;
         for _ in 0..self.slot_count {
             // The length of these arrays was validated in `UnitIndex::parse`.
+            //
             // Per DWARF 5 Section 7.3.5.3, 0 is a valid hash value while the row
             // index in a used slot is always non-zero, so check the row index first.
             let mut hash_rows = self.hash_rows.clone();
@@ -571,11 +572,12 @@ mod tests {
         let section = Section::with_endian(Endian::Big)
             // Header.
             .D16(5).D16(0).D32(2).D32(3).D32(4)
-            // Slots.
+            // Hash table.
             .D64(0xffff_fff2_ffff_fff1)
             .D64(0xffff_fff0_ffff_fff1)
             .D64(0xffff_fff1_ffff_fff1)
             .D64(0)
+            // Row indices.
             .D32(3).D32(1).D32(2).D32(0)
             // Sections.
             .D32(constants::DW_SECT_INFO.0)
@@ -600,28 +602,28 @@ mod tests {
 
     #[test]
     fn test_hash_zero_signature() {
-        // An empty 1-slot index has hash_id = 0 and row = 0; find(0) must return None.
+        // find(0) must not return the unused slot (hash_id = 0 and row = 0).
         #[rustfmt::skip]
-        let empty_slot = Section::with_endian(Endian::Big)
+        let section = Section::with_endian(Endian::Big)
             .D16(5).D16(0).D32(0).D32(0).D32(1)
             .D64(0)
             .D32(0);
-        let buf = empty_slot.get_contents().unwrap();
+        let buf = section.get_contents().unwrap();
         let index = UnitIndex::parse(EndianSlice::new(&buf, BigEndian)).unwrap();
         assert_eq!(index.find(0), None);
 
-        // Per DWARF 5 Section 7.3.5.3, 0 is a valid hash signature and empty slots are
-        // indicated by a 0 entry in the parallel row-index table.
-        // Slot 0 holds signature 0 (row 1); signature 4 collides on slot 0 (4 & 3 == 0)
-        // with secondary step H' = (((4 >> 32) & 3) | 1) = 1, so it is placed in slot 1 (row 2).
-        // Slots 2 and 3 are empty (hash_id = 0, row = 0).
+        // find() must treat a slot as unused only if row = 0, not hash_id = 0.
+        // Row 1 (hash_id = 0) is placed in slot 0.
+        // Row 2 (hash_id = 4) collides on slot 0 (4 & 3 == 0) with secondary step
+        // H' = (((4 >> 32) & 3) | 1) = 1, so it is placed in slot 1.
+        // Slots 2 and 3 are unused (hash_id = 0, row = 0).
         #[rustfmt::skip]
         let section = Section::with_endian(Endian::Big)
             // Header: version=5, padding=0, section_count=1, unit_count=2, slot_count=4.
             .D16(5).D16(0).D32(1).D32(2).D32(4)
-            // Hash table of signatures.
+            // Hash table.
             .D64(0).D64(4).D64(0).D64(0)
-            // Parallel table of row indices.
+            // Row indices.
             .D32(1).D32(2).D32(0).D32(0)
             // Section columns.
             .D32(constants::DW_SECT_INFO.0)
