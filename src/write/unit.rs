@@ -1150,11 +1150,7 @@ impl AttributeValue {
             }
             AttributeValue::DebugInfoRef(_) => {
                 debug_assert_form!(constants::DW_FORM_ref_addr);
-                if unit.version() == 2 {
-                    unit.address_size() as usize
-                } else {
-                    unit.format().word_size() as usize
-                }
+                DebugInfoRef::size(unit.encoding()) as usize
             }
             AttributeValue::DebugInfoRefSup(_) => {
                 match unit.format() {
@@ -1369,23 +1365,7 @@ impl AttributeValue {
             }
             AttributeValue::DebugInfoRef(reference) => {
                 debug_assert_form!(constants::DW_FORM_ref_addr);
-                let size = if unit.version() == 2 {
-                    unit.address_size()
-                } else {
-                    unit.format().word_size()
-                };
-                match reference {
-                    DebugInfoRef::Symbol(symbol) => w.write_reference(symbol, size)?,
-                    DebugInfoRef::Entry(unit, entry) => {
-                        debug_info_refs.push(DebugInfoFixup {
-                            offset: w.len(),
-                            unit,
-                            entry,
-                            size,
-                        });
-                        w.write_udata(0, size)?;
-                    }
-                }
+                reference.write(&mut w.0, Some(debug_info_refs), unit.encoding())?;
             }
             AttributeValue::DebugInfoRefSup(val) => {
                 match unit.format() {
@@ -1582,6 +1562,39 @@ pub enum DebugInfoRef {
     ///
     /// This only supports references in units that are emitted together.
     Entry(UnitId, UnitEntryId),
+}
+
+impl DebugInfoRef {
+    pub(crate) fn size(encoding: Encoding) -> u8 {
+        if encoding.version == 2 {
+            encoding.address_size
+        } else {
+            encoding.format.word_size()
+        }
+    }
+
+    pub(crate) fn write<W: Writer>(
+        self,
+        w: &mut W,
+        refs: Option<&mut Vec<DebugInfoFixup>>,
+        encoding: Encoding,
+    ) -> Result<()> {
+        let size = Self::size(encoding);
+        match self {
+            DebugInfoRef::Symbol(symbol) => w.write_reference(symbol, size)?,
+            DebugInfoRef::Entry(unit, entry) => {
+                let refs = refs.ok_or(Error::InvalidReference)?;
+                refs.push(DebugInfoFixup {
+                    offset: w.len(),
+                    unit,
+                    entry,
+                    size,
+                });
+                w.write_udata(0, size)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A reference to a `.debug_info` entry that has yet to be resolved.

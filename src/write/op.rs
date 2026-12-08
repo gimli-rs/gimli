@@ -578,8 +578,8 @@ impl Operation {
             Operation::Skip(_) => 2,
             Operation::Branch(_) => 2,
             Operation::Call(_) => 4,
-            Operation::CallRef(_) => encoding.format.word_size() as usize,
-            Operation::VariableValue(_) => encoding.format.word_size() as usize,
+            Operation::CallRef(_) => DebugInfoRef::size(encoding) as usize,
+            Operation::VariableValue(_) => DebugInfoRef::size(encoding) as usize,
             Operation::Convert(base) => match base {
                 Some(base) => base_size(base)?,
                 None => 1,
@@ -601,11 +601,7 @@ impl Operation {
             }
             Operation::ImplicitValue(ref data) => uleb128_size(data.len() as u64) + data.len(),
             Operation::ImplicitPointer { byte_offset, .. } => {
-                let size = if encoding.version == 2 {
-                    encoding.address_size
-                } else {
-                    encoding.format.word_size()
-                };
+                let size = DebugInfoRef::size(encoding);
                 size as usize + sleb128_size(byte_offset)
             }
             Operation::Piece { size_in_bytes } => uleb128_size(size_in_bytes),
@@ -743,37 +739,11 @@ impl Operation {
             }
             Operation::CallRef(entry) => {
                 w.write_u8(constants::DW_OP_call_ref.0)?;
-                let size = encoding.format.word_size();
-                match entry {
-                    DebugInfoRef::Symbol(symbol) => w.write_reference(symbol, size)?,
-                    DebugInfoRef::Entry(unit, entry) => {
-                        let refs = refs.ok_or(Error::InvalidReference)?;
-                        refs.push(DebugInfoFixup {
-                            offset: w.len(),
-                            unit,
-                            entry,
-                            size,
-                        });
-                        w.write_udata(0, size)?;
-                    }
-                }
+                entry.write(w, refs, encoding)?;
             }
             Operation::VariableValue(entry) => {
                 w.write_u8(constants::DW_OP_GNU_variable_value.0)?;
-                let size = encoding.format.word_size();
-                match entry {
-                    DebugInfoRef::Symbol(symbol) => w.write_reference(symbol, size)?,
-                    DebugInfoRef::Entry(unit, entry) => {
-                        let refs = refs.ok_or(Error::InvalidReference)?;
-                        refs.push(DebugInfoFixup {
-                            offset: w.len(),
-                            unit,
-                            entry,
-                            size,
-                        });
-                        w.write_udata(0, size)?;
-                    }
-                }
+                entry.write(w, refs, encoding)?;
             }
             Operation::Convert(base) => {
                 if encoding.version >= 5 {
@@ -826,26 +796,7 @@ impl Operation {
                 } else {
                     w.write_u8(constants::DW_OP_GNU_implicit_pointer.0)?;
                 }
-                let size = if encoding.version == 2 {
-                    encoding.address_size
-                } else {
-                    encoding.format.word_size()
-                };
-                match entry {
-                    DebugInfoRef::Symbol(symbol) => {
-                        w.write_reference(symbol, size)?;
-                    }
-                    DebugInfoRef::Entry(unit, entry) => {
-                        let refs = refs.ok_or(Error::InvalidReference)?;
-                        refs.push(DebugInfoFixup {
-                            offset: w.len(),
-                            unit,
-                            entry,
-                            size,
-                        });
-                        w.write_udata(0, size)?;
-                    }
-                }
+                entry.write(w, refs, encoding)?;
                 w.write_sleb128(byte_offset)?;
             }
             Operation::Piece { size_in_bytes } => {
