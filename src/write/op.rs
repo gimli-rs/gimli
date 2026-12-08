@@ -896,6 +896,24 @@ pub(crate) mod convert {
             convert_address: &dyn Fn(u64) -> Option<Address>,
             refs: &dyn ConvertDebugInfoRef,
         ) -> ConvertResult<Expression> {
+            Self::from_nested(
+                from_expression,
+                encoding,
+                unit,
+                convert_address,
+                refs,
+                false,
+            )
+        }
+
+        fn from_nested<R: Reader<Offset = usize>>(
+            from_expression: read::Expression<R>,
+            encoding: Encoding,
+            unit: Option<read::UnitRef<'_, R>>,
+            convert_address: &dyn Fn(u64) -> Option<Address>,
+            refs: &dyn ConvertDebugInfoRef,
+            nested: bool,
+        ) -> ConvertResult<Expression> {
             // Calculate offsets for use in branch/skip operations.
             let mut offsets = Vec::new();
             let mut offset = 0;
@@ -1025,12 +1043,17 @@ pub(crate) mod convert {
                         Operation::ImplicitPointer { entry, byte_offset }
                     }
                     read::Operation::EntryValue { expression } => {
-                        let expression = Expression::from(
+                        if nested {
+                            // TODO(breaking): better error
+                            return Err(ConvertError::UnsupportedOperation);
+                        }
+                        let expression = Expression::from_nested(
                             read::Expression(expression),
                             encoding,
                             unit,
                             convert_address,
                             refs,
+                            true,
                         )?;
                         Operation::EntryValue(expression)
                     }

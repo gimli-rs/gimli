@@ -935,6 +935,9 @@ pub enum EvaluationResult<R: Reader> {
     /// expression at the entry point of the current subprogram.  Once the
     /// caller determines what value to provide it should resume the
     /// `Evaluation` by calling `Evaluation::resume_with_entry_value`.
+    ///
+    /// It is recommended to treat this as an error if it occurs while
+    /// already evaluating an entry value.
     RequiresEntryValue(Expression<R>),
     /// The `Evaluation` needs the value of the parameter at the given location
     /// in the current function's caller.  Once the caller determines what value
