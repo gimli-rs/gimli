@@ -1333,9 +1333,7 @@ fn dump_attr_value<R: Reader, W: Write>(
             writeln!(w, "{:#x}", address)?;
         }
         gimli::AttributeValue::Block(data) => {
-            for byte in data.to_slice()?.iter() {
-                write!(w, "{:02x}", byte)?;
-            }
+            dump_bytes(w, &data)?;
             writeln!(w)?;
         }
         gimli::AttributeValue::Data1(_)
@@ -1395,10 +1393,7 @@ fn dump_attr_value<R: Reader, W: Write>(
         }
         gimli::AttributeValue::Exprloc(ref data) => {
             if let gimli::AttributeValue::Exprloc(_) = attr.raw_value() {
-                write!(w, "len 0x{:04x}: ", data.0.len())?;
-                for byte in data.0.to_slice()?.iter() {
-                    write!(w, "{:02x}", byte)?;
-                }
+                dump_bytes(w, &data.0)?;
                 write!(w, ": ")?;
             }
             dump_exprloc(w, unit, data)?;
@@ -1605,6 +1600,15 @@ fn dump_exprloc<R: Reader, W: Write>(
     unit: gimli::UnitRef<R>,
     data: &gimli::Expression<R>,
 ) -> Result<()> {
+    dump_exprloc_nested(w, unit, data, false)
+}
+
+fn dump_exprloc_nested<R: Reader, W: Write>(
+    w: &mut W,
+    unit: gimli::UnitRef<R>,
+    data: &gimli::Expression<R>,
+    nested: bool,
+) -> Result<()> {
     let mut pc = data.0.clone();
     let mut space = false;
     while pc.len() != 0 {
@@ -1616,7 +1620,7 @@ fn dump_exprloc<R: Reader, W: Write>(
                 } else {
                     space = true;
                 }
-                dump_op(w, unit, pc_clone, op)?;
+                dump_op(w, unit, pc_clone, op, nested)?;
             }
             Err(gimli::Error::InvalidExpression(op)) => {
                 writeln!(w, "WARNING: unsupported operation 0x{:02x}", op.0)?;
@@ -1644,6 +1648,7 @@ fn dump_op<R: Reader, W: Write>(
     unit: gimli::UnitRef<R>,
     mut pc: R,
     op: gimli::Operation<R>,
+    nested: bool,
 ) -> Result<()> {
     let dwop = gimli::DwOp(pc.read_u8()?);
     write!(w, "{}", dwop)?;
@@ -1743,18 +1748,19 @@ fn dump_op<R: Reader, W: Write>(
             write!(w, " 0x{:08x} offset 0x{:08x}", size_in_bits, bit_offset)?;
         }
         gimli::Operation::ImplicitValue { data } => {
-            let data = data.to_slice()?;
-            write!(w, " len {:#x} contents 0x", data.len())?;
-            for byte in data.iter() {
-                write!(w, "{:02x}", byte)?;
-            }
+            write!(w, " ")?;
+            dump_bytes(w, &data)?;
         }
         gimli::Operation::ImplicitPointer { value, byte_offset } => {
             write!(w, " 0x{:08x} {}", value.0, byte_offset)?;
         }
         gimli::Operation::EntryValue { expression } => {
             write!(w, "(")?;
-            dump_exprloc(w, unit, &gimli::Expression(expression))?;
+            if nested {
+                dump_bytes(w, &expression)?;
+            } else {
+                dump_exprloc_nested(w, unit, &gimli::Expression(expression), true)?;
+            }
             write!(w, ")")?;
         }
         gimli::Operation::ParameterRef { offset } => {
@@ -1774,10 +1780,8 @@ fn dump_op<R: Reader, W: Write>(
             write!(w, " ({:#x})", address)?;
         }
         gimli::Operation::TypedLiteral { base_type, value } => {
-            write!(w, " type 0x{:08x} contents 0x", base_type.0)?;
-            for byte in value.to_slice()?.iter() {
-                write!(w, "{:02x}", byte)?;
-            }
+            write!(w, " type 0x{:08x} ", base_type.0)?;
+            dump_bytes(w, &value)?;
         }
         gimli::Operation::Convert { base_type } => {
             write!(w, " type 0x{:08x}", base_type.0)?;
@@ -1821,6 +1825,15 @@ fn dump_op<R: Reader, W: Write>(
         | gimli::Operation::StackValue
         | gimli::Operation::Uninitialized => {}
     };
+    Ok(())
+}
+
+fn dump_bytes<R: Reader, W: Write>(w: &mut W, data: &R) -> Result<()> {
+    let data = data.to_slice()?;
+    write!(w, "len {:#x} contents 0x", data.len())?;
+    for byte in data.iter() {
+        write!(w, "{:02x}", byte)?;
+    }
     Ok(())
 }
 
