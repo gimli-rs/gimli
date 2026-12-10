@@ -695,16 +695,14 @@ where
                 })
             }
             constants::DW_OP_call_ref => {
-                let value = bytes.read_offset(encoding.format)?;
+                let value = read_debug_info_offset(bytes, encoding)?;
                 Ok(Operation::Call {
-                    offset: DieReference::DebugInfoRef(DebugInfoOffset(value)),
+                    offset: DieReference::DebugInfoRef(value),
                 })
             }
             constants::DW_OP_GNU_variable_value => {
-                let value = bytes.read_offset(encoding.format)?;
-                Ok(Operation::VariableValue {
-                    offset: DebugInfoOffset(value),
-                })
+                let offset = read_debug_info_offset(bytes, encoding)?;
+                Ok(Operation::VariableValue { offset })
             }
             constants::DW_OP_form_tls_address | constants::DW_OP_GNU_push_tls_address => {
                 Ok(Operation::TLS)
@@ -725,18 +723,9 @@ where
             }
             constants::DW_OP_stack_value => Ok(Operation::StackValue),
             constants::DW_OP_implicit_pointer | constants::DW_OP_GNU_implicit_pointer => {
-                let value = if encoding.version == 2 {
-                    bytes
-                        .read_address(encoding.address_size)
-                        .and_then(Offset::from_u64)?
-                } else {
-                    bytes.read_offset(encoding.format)?
-                };
+                let value = read_debug_info_offset(bytes, encoding)?;
                 let byte_offset = bytes.read_sleb128()?;
-                Ok(Operation::ImplicitPointer {
-                    value: DebugInfoOffset(value),
-                    byte_offset,
-                })
+                Ok(Operation::ImplicitPointer { value, byte_offset })
             }
             constants::DW_OP_addrx | constants::DW_OP_GNU_addr_index => {
                 let index = bytes.read_uleb128().and_then(R::Offset::from_u64)?;
@@ -832,6 +821,18 @@ where
             _ => Err(Error::InvalidExpression(name)),
         }
     }
+}
+
+fn read_debug_info_offset<R: Reader>(
+    bytes: &mut R,
+    encoding: Encoding,
+) -> Result<DebugInfoOffset<R::Offset>> {
+    if encoding.version == 2 {
+        bytes.read_sized_offset(encoding.address_size)
+    } else {
+        bytes.read_offset(encoding.format)
+    }
+    .map(DebugInfoOffset)
 }
 
 #[derive(Debug)]
@@ -2529,6 +2530,47 @@ mod tests {
         for item in inputs.iter() {
             let (op, arg, ref expect) = *item;
             check_op_parse(|s| s.D8(op.0).L64(arg), expect, encoding);
+        }
+    }
+
+    #[test]
+    fn test_op_parse_debug_info_offset_v2() {
+        // The operand is the address size in DWARF version 2.
+        for (format, address_size) in [(Format::Dwarf32, 8), (Format::Dwarf64, 4)] {
+            let encoding = Encoding {
+                format,
+                version: 2,
+                address_size,
+            };
+            let value = DebugInfoOffset(0x1234_5678);
+            let section = |s: Section, op: constants::DwOp| {
+                let s = s.D8(op.0);
+                match address_size {
+                    4 => s.L32(0x1234_5678),
+                    _ => s.L64(0x1234_5678),
+                }
+            };
+
+            check_op_parse(
+                |s| section(s, constants::DW_OP_call_ref),
+                &Operation::Call {
+                    offset: DieReference::DebugInfoRef(value),
+                },
+                encoding,
+            );
+            check_op_parse(
+                |s| section(s, constants::DW_OP_GNU_variable_value),
+                &Operation::VariableValue { offset: value },
+                encoding,
+            );
+            check_op_parse(
+                |s| section(s, constants::DW_OP_GNU_implicit_pointer).sleb(0x123),
+                &Operation::ImplicitPointer {
+                    value,
+                    byte_offset: 0x123,
+                },
+                encoding,
+            );
         }
     }
 
