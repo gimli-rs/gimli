@@ -1348,6 +1348,7 @@ where
                 }
                 include_directories.push(AttributeValue::String(directory));
             }
+            include_directories.shrink_to_fit();
         } else {
             comp_dir = None;
             directory_entry_format = FileEntryFormat::parse(rest)?;
@@ -1383,6 +1384,7 @@ where
                 }
                 file_names.push(FileEntry::parse(rest, path_name)?);
             }
+            file_names.shrink_to_fit();
         } else {
             comp_file = None;
             file_name_entry_format = FileEntryFormat::parse(rest)?;
