@@ -7,7 +7,6 @@ use alloc::sync::Arc;
 use core::fmt::Debug;
 use core::hash::{Hash, Hasher};
 use core::ops::{Deref, Index, Range, RangeFrom, RangeTo};
-use core::slice;
 use core::str;
 use stable_deref_trait::CloneStableDeref;
 
@@ -123,7 +122,10 @@ where
     Endian: Endianity,
     T: CloneStableDeref<Target = [u8]> + Debug,
 {
-    range: SubRange<T>,
+    // Each clone shares the storage but has its own unread range, start..end.
+    bytes: T,
+    start: usize,
+    end: usize,
     endian: Endian,
 }
 
@@ -156,81 +158,6 @@ where
     }
 }
 
-// This is separated out from `EndianReader` so that we can avoid running afoul
-// of borrowck. We need to `read_slice(&mut self, ...) -> &[u8]` and then call
-// `self.endian.read_whatever` on the result. The problem is that the returned
-// slice keeps the `&mut self` borrow active, so we wouldn't be able to access
-// `self.endian`. Splitting the sub-range out from the endian lets us work
-// around this, making it so that only the `self.range` borrow is held active,
-// not all of `self`.
-//
-// This also serves to encapsulate the unsafe code concerning `CloneStableDeref`.
-// The `bytes` member is held so that the bytes live long enough, and the
-// `CloneStableDeref` ensures these bytes never move.  The `ptr` and `len`
-// members point inside `bytes`, and are updated during read operations.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct SubRange<T>
-where
-    T: CloneStableDeref<Target = [u8]> + Debug,
-{
-    bytes: T,
-    ptr: *const u8,
-    len: usize,
-}
-
-unsafe impl<T> Send for SubRange<T> where T: CloneStableDeref<Target = [u8]> + Debug + Send {}
-
-unsafe impl<T> Sync for SubRange<T> where T: CloneStableDeref<Target = [u8]> + Debug + Sync {}
-
-impl<T> SubRange<T>
-where
-    T: CloneStableDeref<Target = [u8]> + Debug,
-{
-    #[inline]
-    fn new(bytes: T) -> Self {
-        let ptr = bytes.as_ptr();
-        let len = bytes.len();
-        SubRange { bytes, ptr, len }
-    }
-
-    #[inline]
-    fn bytes(&self) -> &[u8] {
-        // Safe because `T` implements `CloneStableDeref`, `bytes` can't be modified,
-        // and all operations that modify `ptr` and `len` ensure they stay in range.
-        unsafe { slice::from_raw_parts(self.ptr, self.len) }
-    }
-
-    #[inline]
-    fn len(&self) -> usize {
-        self.len
-    }
-
-    #[inline]
-    fn truncate(&mut self, len: usize) {
-        assert!(len <= self.len);
-        self.len = len;
-    }
-
-    #[inline]
-    fn skip(&mut self, len: usize) {
-        assert!(len <= self.len);
-        self.ptr = unsafe { self.ptr.add(len) };
-        self.len -= len;
-    }
-
-    #[inline]
-    fn read_slice(&mut self, len: usize) -> Option<&[u8]> {
-        if self.len() < len {
-            None
-        } else {
-            // Same as for `bytes()`.
-            let bytes = unsafe { slice::from_raw_parts(self.ptr, len) };
-            self.skip(len);
-            Some(bytes)
-        }
-    }
-}
-
 impl<Endian, T> EndianReader<Endian, T>
 where
     Endian: Endianity,
@@ -240,7 +167,9 @@ where
     #[inline]
     pub fn new(bytes: T, endian: Endian) -> EndianReader<Endian, T> {
         EndianReader {
-            range: SubRange::new(bytes),
+            start: 0,
+            end: bytes.len(),
+            bytes,
             endian,
         }
     }
@@ -248,7 +177,7 @@ where
     /// Return a reference to the raw bytes underlying this reader.
     #[inline]
     pub fn bytes(&self) -> &[u8] {
-        self.range.bytes()
+        &self.bytes[self.start..self.end]
     }
 }
 
@@ -282,9 +211,8 @@ where
     ///
     /// Panics if the range is out of bounds.
     pub fn range(&self, idx: Range<usize>) -> EndianReader<Endian, T> {
-        let mut r = self.clone();
-        r.range.skip(idx.start);
-        r.range.truncate(idx.len());
+        let mut r = self.range_from(idx.start..);
+        r.truncate(idx.len()).expect("range out of bounds");
         r
     }
 
@@ -308,7 +236,7 @@ where
     /// Panics if the range is out of bounds.
     pub fn range_from(&self, idx: RangeFrom<usize>) -> EndianReader<Endian, T> {
         let mut r = self.clone();
-        r.range.skip(idx.start);
+        r.skip(idx.start).expect("range start out of bounds");
         r
     }
 
@@ -332,7 +260,7 @@ where
     /// Panics if the range is out of bounds.
     pub fn range_to(&self, idx: RangeTo<usize>) -> EndianReader<Endian, T> {
         let mut r = self.clone();
-        r.range.truncate(idx.end);
+        r.truncate(idx.end).expect("range end out of bounds");
         r
     }
 }
@@ -385,12 +313,12 @@ where
 
     #[inline]
     fn len(&self) -> usize {
-        self.range.len()
+        self.end - self.start
     }
 
     #[inline]
     fn empty(&mut self) {
-        self.range.truncate(0);
+        self.end = self.start;
     }
 
     #[inline]
@@ -398,7 +326,7 @@ where
         if self.len() < len {
             Err(Error::UnexpectedEof(self.offset_id()))
         } else {
-            self.range.truncate(len);
+            self.end = self.start + len;
             Ok(())
         }
     }
@@ -442,7 +370,7 @@ where
         if self.len() < len {
             Err(Error::UnexpectedEof(self.offset_id()))
         } else {
-            self.range.skip(len);
+            self.start += len;
             Ok(())
         }
     }
@@ -453,8 +381,8 @@ where
             Err(Error::UnexpectedEof(self.offset_id()))
         } else {
             let mut r = self.clone();
-            r.range.truncate(len);
-            self.range.skip(len);
+            self.start += len;
+            r.end = self.start;
             Ok(r)
         }
     }
@@ -479,13 +407,12 @@ where
 
     #[inline]
     fn read_slice(&mut self, buf: &mut [u8]) -> Result<()> {
-        match self.range.read_slice(buf.len()) {
-            Some(slice) => {
-                buf.copy_from_slice(slice);
-                Ok(())
-            }
-            None => Err(Error::UnexpectedEof(self.offset_id())),
-        }
+        let Some(bytes) = self.bytes().get(..buf.len()) else {
+            return Err(Error::UnexpectedEof(self.offset_id()));
+        };
+        buf.copy_from_slice(bytes);
+        self.start += buf.len();
+        Ok(())
     }
 }
 
@@ -504,6 +431,63 @@ mod tests {
     const BUF: &[u8] = &[1, 2, 3, 4, 5, 6, 7, 8, 9, 0];
 
     #[test]
+    #[cfg(feature = "std")]
+    fn shared_subranges_keep_independent_offsets() {
+        fn assert_send_sync<T: Send + Sync>(_: &T) {}
+
+        let base = native_reader(Arc::<[u8]>::from(BUF));
+        assert_send_sync(&base);
+        let mut reader = base.range(2..9);
+        let mut left = reader.split(3).unwrap();
+        let saved = left.clone();
+
+        assert_eq!(left.read_u8().unwrap(), BUF[2]);
+        left.truncate(1).unwrap();
+        assert_eq!(left.bytes(), &BUF[3..4]);
+        assert_eq!(saved.bytes(), &BUF[2..5]);
+        assert_eq!(reader.bytes(), &BUF[5..9]);
+        assert_eq!(reader.offset_from(&base), 5);
+        assert_eq!(base.lookup_offset_id(left.offset_id()), Some(3));
+        assert_eq!(saved.lookup_offset_id(reader.offset_id()), Some(3));
+    }
+
+    #[test]
+    fn read_slice_stops_at_the_end_of_a_subrange() {
+        let base = native_reader(BUF);
+        let mut reader = base.range(2..5);
+        let id = reader.offset_id();
+        let mut dest = [0xaa; 4];
+        assert_eq!(reader.read_slice(&mut dest), Err(Error::UnexpectedEof(id)));
+        assert_eq!(dest, [0xaa; 4]);
+        assert_eq!(reader.offset_id(), id);
+        let mut buf = [0; 3];
+        reader.read_slice(&mut buf).unwrap();
+        assert_eq!(buf, BUF[2..5]);
+        reader.read_slice(&mut []).unwrap();
+        assert!(reader.is_empty());
+        let end = reader.offset_id();
+        assert_eq!(reader.read_u8(), Err(Error::UnexpectedEof(end)));
+        assert_eq!(reader.offset_id(), base.range_from(5..).offset_id());
+        assert_eq!(reader.offset_from(&base), 5);
+    }
+
+    #[test]
+    fn read_uleb128_in_subrange() {
+        let base = native_reader(&[0, 127, 0x80, 1, 0][..]);
+        let mut reader = base.range(1..4);
+        assert_eq!(reader.read_uleb128(), Ok(127));
+        assert_eq!(reader.offset_from(&base), 2);
+        let mut short = reader.range_to(..1);
+        let next = base.range_from(3..).offset_id();
+        assert_eq!(short.read_uleb128(), Err(Error::UnexpectedEof(next)));
+        assert_eq!(short.offset_id(), next);
+        assert_eq!(reader.read_uleb128(), Ok(128));
+        let end = base.range_from(4..).offset_id();
+        assert_eq!(reader.read_uleb128(), Err(Error::UnexpectedEof(end)));
+        assert_eq!(reader.offset_id(), end);
+    }
+
+    #[test]
     fn test_reader_split() {
         let mut reader = native_reader(BUF);
         let left = reader.split(3).unwrap();
@@ -513,8 +497,12 @@ mod tests {
 
     #[test]
     fn test_reader_split_out_of_bounds() {
-        let mut reader = native_reader(BUF);
-        assert!(reader.split(30).is_err());
+        let base = native_reader(BUF);
+        let mut reader = base.range(2..6);
+        let id = reader.offset_id();
+        assert_eq!(reader.split(5), Err(Error::UnexpectedEof(id)));
+        assert_eq!(reader.offset_id(), id);
+        assert_eq!(reader.bytes(), &BUF[2..6]);
     }
 
     #[test]
