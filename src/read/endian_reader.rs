@@ -174,6 +174,12 @@ where
         }
     }
 
+    // Offset calculations only need the address of the first unread byte.
+    #[inline]
+    fn start_address(&self) -> usize {
+        self.bytes.as_ptr() as usize + self.start
+    }
+
     /// Return a reference to the raw bytes underlying this reader.
     #[inline]
     pub fn bytes(&self) -> &[u8] {
@@ -333,23 +339,23 @@ where
 
     #[inline]
     fn offset_from(&self, base: &EndianReader<Endian, T>) -> usize {
-        let base_ptr = base.bytes().as_ptr() as usize;
-        let ptr = self.bytes().as_ptr() as usize;
+        let base_ptr = base.start_address();
+        let ptr = self.start_address();
         debug_assert!(base_ptr <= ptr);
-        debug_assert!(ptr + self.bytes().len() <= base_ptr + base.bytes().len());
+        debug_assert!(ptr + self.len() <= base_ptr + base.len());
         ptr - base_ptr
     }
 
     #[inline]
     fn offset_id(&self) -> ReaderOffsetId {
-        ReaderOffsetId(self.bytes().as_ptr() as u64)
+        ReaderOffsetId(self.start_address() as u64)
     }
 
     #[inline]
     fn lookup_offset_id(&self, id: ReaderOffsetId) -> Option<Self::Offset> {
         let id = id.0;
-        let self_id = self.bytes().as_ptr() as u64;
-        let self_len = self.bytes().len() as u64;
+        let self_id = self.offset_id().0;
+        let self_len = self.len() as u64;
         if id >= self_id && id <= self_id + self_len {
             Some((id - self_id) as usize)
         } else {
@@ -407,10 +413,14 @@ where
 
     #[inline]
     fn read_slice(&mut self, buf: &mut [u8]) -> Result<()> {
-        let Some(bytes) = self.bytes().get(..buf.len()) else {
+        if buf.len() > self.len() {
             return Err(Error::UnexpectedEof(self.offset_id()));
-        };
-        buf.copy_from_slice(bytes);
+        }
+        if let [byte] = buf {
+            *byte = self.bytes[self.start];
+        } else {
+            buf.copy_from_slice(&self.bytes[self.start..self.start + buf.len()]);
+        }
         self.start += buf.len();
         Ok(())
     }
