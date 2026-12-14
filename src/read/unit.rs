@@ -2192,16 +2192,20 @@ pub(crate) fn skip_attributes<R: Reader>(
                     continue;
                 }
                 constants::DW_FORM_block1 => {
-                    skip_bytes = input.read_u8().map(R::Offset::from_u8)?;
+                    let len = input.read_u8().map(R::Offset::from_u8)?;
+                    input.skip(len)?;
                 }
                 constants::DW_FORM_block2 => {
-                    skip_bytes = input.read_u16().map(R::Offset::from_u16)?;
+                    let len = input.read_u16().map(R::Offset::from_u16)?;
+                    input.skip(len)?;
                 }
                 constants::DW_FORM_block4 => {
-                    skip_bytes = input.read_u32().map(R::Offset::from_u32)?;
+                    let len = input.read_u32().map(R::Offset::from_u32)?;
+                    input.skip(len)?;
                 }
                 constants::DW_FORM_block | constants::DW_FORM_exprloc => {
-                    skip_bytes = input.read_uleb128().and_then(R::Offset::from_u64)?;
+                    let len = input.read_uleb128().and_then(R::Offset::from_u64)?;
+                    input.skip(len)?;
                 }
                 constants::DW_FORM_string => {
                     let _ = input.read_null_terminated_slice()?;
@@ -4656,6 +4660,27 @@ mod tests {
             parse_attribute(input, encoding, spec),
             Err(Error::InvalidImplicitConst)
         );
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn test_skip_attributes_block_length() {
+        let encoding = Encoding {
+            format: Format::Dwarf32,
+            version: 5,
+            address_size: 8,
+        };
+        // An exprloc length of u64::MAX, followed by a fixed size form.
+        let buf = [
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01, 0x00,
+        ];
+        let specs = [
+            AttributeSpecification::new(DW_AT_location, DW_FORM_exprloc, None),
+            AttributeSpecification::new(DW_AT_byte_size, DW_FORM_data1, None),
+        ];
+        let input = &mut EndianSlice::new(&buf, LittleEndian);
+        let result = skip_attributes(input, encoding, &specs);
+        assert!(matches!(result, Err(Error::UnexpectedEof(_))));
     }
 
     fn assert_entry_name<Endian>(
