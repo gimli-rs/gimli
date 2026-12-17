@@ -115,11 +115,14 @@ impl RangeListTable {
                         w.write_address(end, address_size)?;
                     }
                     Range::StartLength { begin, length } => {
+                        // Wrap because this won't overflow for realistic inputs.
                         let end = match begin {
-                            Address::Constant(begin) => Address::Constant(begin + length),
+                            Address::Constant(begin) => {
+                                Address::Constant(begin.wrapping_add(length))
+                            }
                             Address::Symbol { symbol, addend } => Address::Symbol {
                                 symbol,
-                                addend: addend + length as i64,
+                                addend: addend.wrapping_add(length as i64),
                             },
                         };
                         if begin == end {
