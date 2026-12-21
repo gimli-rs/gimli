@@ -156,8 +156,19 @@ impl<R: Reader> EhFrameHdr<R> {
         }
         let eh_frame_ptr = parse_encoded_pointer(eh_frame_ptr_enc, &parameters, &mut reader)?;
 
+        // The table exists only so that it can be binary searched, which requires a
+        // fixed size encoding. Treat any other encoding, including
+        // `DW_EH_PE_omit`, as if there were no table at all, so that
+        // `eh_frame_ptr` is still usable for a linear search.
+        let row_size = match table_enc.format() {
+            constants::DW_EH_PE_sdata2 | constants::DW_EH_PE_udata2 => 4,
+            constants::DW_EH_PE_sdata4 | constants::DW_EH_PE_udata4 => 8,
+            constants::DW_EH_PE_sdata8 | constants::DW_EH_PE_udata8 => 16,
+            _ => 0,
+        };
+
         let fde_count;
-        if fde_count_enc == constants::DW_EH_PE_omit || table_enc == constants::DW_EH_PE_omit {
+        if fde_count_enc == constants::DW_EH_PE_omit || row_size == 0 {
             fde_count = 0
         } else {
             if fde_count_enc != fde_count_enc.format() {
@@ -171,18 +182,10 @@ impl<R: Reader> EhFrameHdr<R> {
         // data after the table is permitted.
         let mut table = reader;
         if fde_count != 0 {
-            let row_size = match table_enc.format() {
-                constants::DW_EH_PE_sdata2 | constants::DW_EH_PE_udata2 => Some(4),
-                constants::DW_EH_PE_sdata4 | constants::DW_EH_PE_udata4 => Some(8),
-                constants::DW_EH_PE_sdata8 | constants::DW_EH_PE_udata8 => Some(16),
-                _ => None,
-            };
-            if let Some(row_size) = row_size {
-                let len = fde_count
-                    .checked_mul(row_size)
-                    .ok_or(Error::UnsupportedOffset)?;
-                table.truncate(R::Offset::from_u64(len)?)?;
-            }
+            let len = fde_count
+                .checked_mul(row_size)
+                .ok_or(Error::UnsupportedOffset)?;
+            table.truncate(R::Offset::from_u64(len)?)?;
         }
 
         Ok(ParsedEhFrameHdr {
@@ -6533,6 +6536,9 @@ mod tests {
 
     #[test]
     fn test_eh_frame_hdr_varlen_table() {
+        // A variable length table encoding can't be binary searched, and
+        // `fde_count` isn't checked against the table either, so there is no
+        // table. `eh_frame_ptr` is still parsed.
         let section = Section::with_endian(Endian::Little)
             .L8(1)
             .L8(0x0b)
@@ -6546,15 +6552,7 @@ mod tests {
         assert!(result.is_ok());
         let result = result.unwrap();
         assert_eq!(result.eh_frame_ptr(), Pointer::Direct(0x12345));
-        let table = result.table();
-        assert!(table.is_some());
-        let table = table.unwrap();
-        assert_eq!(
-            table.lookup(0, &bases),
-            Err(Error::UnsupportedPointerEncoding(
-                constants::DW_EH_PE_uleb128
-            ))
-        );
+        assert!(result.table().is_none());
     }
 
     #[test]
