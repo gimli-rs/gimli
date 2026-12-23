@@ -2822,9 +2822,14 @@ pub(crate) mod convert {
                     read::AttributeValue::Sdata(val) => val,
                     _ => return Err(ConvertError::InvalidAttributeValue),
                 };
+                // File indices may change during conversion, so they can't
+                // be copied as is.
+                if let read::AttributeValue::FileIndex(val) = attr.value() {
+                    return Ok(AttributeValue::FileIndex(
+                        self.convert_file_index(read_unit, val)?,
+                    ));
+                }
                 // TODO: should we limit which names this is supported for?
-                // For example, if it occurred for DW_AT_decl_file then we
-                // wouldn't correct convert the file index.
                 return Ok(AttributeValue::ImplicitConst(implicit_const_value));
             }
             Ok(match attr.value() {
@@ -4267,6 +4272,67 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_line_ref_implicit_const() {
+        let dir_bytes = b"dir";
+        let file_bytes1 = b"file1";
+        let file_bytes2 = b"file2";
+        let encoding = Encoding {
+            format: Format::Dwarf32,
+            version: 5,
+            address_size: 8,
+        };
+
+        let mut line_program = LineProgram::new(
+            encoding,
+            LineEncoding::default(),
+            LineString::String(dir_bytes.to_vec()),
+            None,
+            LineString::String(file_bytes1.to_vec()),
+            None,
+        );
+        let dir = line_program.default_directory();
+        let file1 = line_program.add_file(LineString::String(file_bytes1.to_vec()), dir, None);
+        line_program.add_file(LineString::String(file_bytes2.to_vec()), dir, None);
+        let mut unit = Unit::new(encoding, line_program);
+        let root = unit.get_mut(unit.root());
+        root.set(
+            constants::DW_AT_name,
+            AttributeValue::String(file_bytes1.to_vec()),
+        );
+        root.set(
+            constants::DW_AT_comp_dir,
+            AttributeValue::String(dir_bytes.to_vec()),
+        );
+        root.set(constants::DW_AT_stmt_list, AttributeValue::LineProgramRef);
+        let child = unit.add(unit.root(), constants::DW_TAG_subprogram);
+        unit.get_mut(child)
+            .set(constants::DW_AT_decl_file, AttributeValue::ImplicitConst(1));
+        let child = unit.add(unit.root(), constants::DW_TAG_subprogram);
+        unit.get_mut(child).set(
+            constants::DW_AT_decl_file,
+            AttributeValue::FileIndex(Some(file1)),
+        );
+
+        let mut dwarf = Dwarf::new();
+        dwarf.units.add(unit);
+        let mut sections = Sections::new(EndianVec::new(LittleEndian));
+        dwarf.write(&mut sections).unwrap();
+
+        let read_dwarf = sections.read(LittleEndian);
+        let convert_dwarf =
+            Dwarf::from(&read_dwarf, &|address| Some(Address::Constant(address))).unwrap();
+        let convert_unit = convert_dwarf.units.get(convert_dwarf.units.id(0));
+        let convert_root = convert_unit.get(convert_unit.root());
+        let convert_entry = convert_unit.get(*convert_root.children().next().unwrap());
+        let convert_attr = convert_entry.get(constants::DW_AT_decl_file).unwrap();
+        let AttributeValue::FileIndex(Some(convert_file_index)) = convert_attr else {
+            panic!("unexpected {:?}", convert_attr);
+        };
+        let convert_path = convert_unit.line_program.get_file(*convert_file_index).0;
+        assert_eq!(convert_dwarf.get_line_string(convert_path), file_bytes2);
     }
 
     #[test]
