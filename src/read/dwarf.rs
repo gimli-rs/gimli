@@ -746,6 +746,9 @@ impl<R: Reader> Dwarf<R> {
             .or_else(|| self.debug_info.lookup_offset_id(id))
             .or_else(|| self.debug_line.lookup_offset_id(id))
             .or_else(|| self.debug_line_str.lookup_offset_id(id))
+            .or_else(|| self.debug_macinfo.lookup_offset_id(id))
+            .or_else(|| self.debug_macro.lookup_offset_id(id))
+            .or_else(|| self.debug_names.lookup_offset_id(id))
             .or_else(|| self.debug_str.lookup_offset_id(id))
             .or_else(|| self.debug_str_offsets.lookup_offset_id(id))
             .or_else(|| self.debug_types.lookup_offset_id(id))
@@ -1771,6 +1774,33 @@ mod tests {
                 assert_eq!(
                     dwarf.format_error(e),
                     "unexpected end of input at .debug_str(sup)+0x1"
+                );
+            }
+        }
+        match dwarf.macinfo(DebugMacinfoOffset(0)).unwrap().next() {
+            Ok(r) => panic!("Unexpected macinfo {:?}", r),
+            Err(e) => {
+                assert_eq!(
+                    dwarf.format_error(e),
+                    "unexpected end of input at .debug_macinfo+0x2"
+                );
+            }
+        }
+        match dwarf.macros(DebugMacroOffset(0)) {
+            Ok(r) => panic!("Unexpected macros {:?}", r),
+            Err(e) => {
+                assert_eq!(
+                    dwarf.format_error(e),
+                    "unexpected end of input at .debug_macro+0x2"
+                );
+            }
+        }
+        match dwarf.debug_names.headers().next() {
+            Ok(r) => panic!("Unexpected names header {:?}", r),
+            Err(e) => {
+                assert_eq!(
+                    dwarf.format_error(e),
+                    "unexpected end of input at .debug_names+0x0"
                 );
             }
         }
