@@ -322,10 +322,7 @@ fn need_entry<R: gimli::Reader<Offset = usize>>(
                 return Ok(true);
             }
             let Some(attr) = entry.attr_value(gimli::DW_AT_location) else {
-                eprintln!(
-                    "Warning: missing DW_AT_location for global variable at {:x?}",
-                    entry.offset.to_unit_section_offset(&entry.read_unit)
-                );
+                // The variable was optimized out.
                 return Ok(false);
             };
             let gimli::read::AttributeValue::Exprloc(expression) = attr else {
@@ -351,15 +348,8 @@ fn need_entry<R: gimli::Reader<Offset = usize>>(
                             return Ok(false);
                         }
                     }
-                    gimli::read::Operation::UnsignedConstant { .. }
-                    | gimli::read::Operation::TLS => {}
-                    _ => {
-                        eprintln!(
-                            "Warning: unhandled DW_AT_location operation for global variable at {:x?}",
-                            entry.offset.to_unit_section_offset(&entry.read_unit)
-                        );
-                        return Ok(false);
-                    }
+                    // Other operations don't affect whether the variable is live.
+                    _ => {}
                 }
             }
             return Ok(true);
