@@ -789,7 +789,10 @@ impl<R: Reader> Dwarf<R> {
 
     /// Return a fallible iterator over the macro information from `.debug_macro` for the given offset.
     pub fn macros(&self, offset: DebugMacroOffset<R::Offset>) -> Result<MacroIter<R>> {
-        self.debug_macro.get_macros(offset)
+        match self.file_type {
+            DwarfFileType::Main => self.debug_macro.get_macros(offset),
+            DwarfFileType::Dwo => self.debug_macro.get_macros_dwo(offset),
+        }
     }
 }
 

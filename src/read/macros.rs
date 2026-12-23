@@ -63,6 +63,7 @@ impl<R: Reader> DebugMacinfo<R> {
             input,
             format: Format::Dwarf32,
             is_macro: false,
+            is_v4_dwo: false,
         })
     }
 }
@@ -157,6 +158,23 @@ impl<R: Reader> DebugMacro<R> {
             input,
             format: header.format(),
             is_macro: true,
+            is_v4_dwo: false,
+        })
+    }
+
+    /// Similar to `get_macros`, but with special handling for .dwo files.
+    ///
+    /// This should only be used when this `DebugMacro` was loaded from a
+    /// .dwo file.
+    pub fn get_macros_dwo(&self, offset: DebugMacroOffset<R::Offset>) -> Result<MacroIter<R>> {
+        let mut input = self.section.clone();
+        input.skip(offset.0)?;
+        let header = MacroUnitHeader::parse(&mut input)?;
+        Ok(MacroIter {
+            input,
+            format: header.format(),
+            is_macro: true,
+            is_v4_dwo: header.version == 4,
         })
     }
 }
@@ -195,8 +213,7 @@ impl<R> From<R> for DebugMacro<R> {
 
 #[derive(Debug, Clone)]
 struct MacroUnitHeader<R: Reader> {
-    /// The version of the macro unit header. At the moment only version 5 is defined.
-    _version: u16,
+    version: u16,
     flags: u8,
     _debug_line_offset: DebugLineOffset<R::Offset>,
 }
@@ -208,6 +225,9 @@ impl<R: Reader> MacroUnitHeader<R> {
 
     fn parse(input: &mut R) -> Result<Self> {
         let version = input.read_u16()?;
+        if version < 4 || version > 5 {
+            return Err(Error::UnknownVersion(u64::from(version)));
+        }
         let flags = input.read_u8()?;
         let format = if flags & Self::OFFSET_SIZE_FLAG == 0 {
             Format::Dwarf32
@@ -224,7 +244,7 @@ impl<R: Reader> MacroUnitHeader<R> {
             return Err(Error::UnsupportedOpcodeOperandsTable);
         }
         Ok(MacroUnitHeader {
-            _version: version,
+            version,
             flags,
             _debug_line_offset,
         })
@@ -328,6 +348,7 @@ pub struct MacroIter<R: Reader> {
     input: R,
     format: Format,
     is_macro: bool,
+    is_v4_dwo: bool,
 }
 
 impl<R: Reader> MacroIter<R> {
@@ -379,19 +400,21 @@ impl<R: Reader> MacroIter<R> {
             constants::DW_MACRO_end_file => Ok(Some(MacroEntry::EndFile)),
             constants::DW_MACRO_define_strp if self.is_macro => {
                 let line = self.input.read_uleb128()?;
-                let text_offset = DebugStrOffset(self.input.read_offset(self.format)?);
-                Ok(Some(MacroEntry::Define {
-                    line,
-                    text: MacroString::StringPointer(text_offset),
-                }))
+                let text = if self.is_v4_dwo {
+                    self.parse_strx()?
+                } else {
+                    self.parse_strp()?
+                };
+                Ok(Some(MacroEntry::Define { line, text }))
             }
             constants::DW_MACRO_undef_strp if self.is_macro => {
                 let line = self.input.read_uleb128()?;
-                let name_offset = DebugStrOffset(self.input.read_offset(self.format)?);
-                Ok(Some(MacroEntry::Undef {
-                    line,
-                    name: MacroString::StringPointer(name_offset),
-                }))
+                let name = if self.is_v4_dwo {
+                    self.parse_strx()?
+                } else {
+                    self.parse_strp()?
+                };
+                Ok(Some(MacroEntry::Undef { line, name }))
             }
             constants::DW_MACRO_import if self.is_macro => {
                 let offset = DebugMacroOffset(self.input.read_offset(self.format)?);
@@ -419,21 +442,13 @@ impl<R: Reader> MacroIter<R> {
             }
             constants::DW_MACRO_define_strx if self.is_macro => {
                 let line = self.input.read_uleb128()?;
-                let index = self.input.read_uleb128().and_then(R::Offset::from_u64)?;
-                let text_index = DebugStrOffsetsIndex(index);
-                Ok(Some(MacroEntry::Define {
-                    line,
-                    text: MacroString::IndirectStringPointer(text_index),
-                }))
+                let text = self.parse_strx()?;
+                Ok(Some(MacroEntry::Define { line, text }))
             }
             constants::DW_MACRO_undef_strx if self.is_macro => {
                 let line = self.input.read_uleb128()?;
-                let index = self.input.read_uleb128().and_then(R::Offset::from_u64)?;
-                let name_index = DebugStrOffsetsIndex(index);
-                Ok(Some(MacroEntry::Undef {
-                    line,
-                    name: MacroString::IndirectStringPointer(name_index),
-                }))
+                let name = self.parse_strx()?;
+                Ok(Some(MacroEntry::Undef { line, name }))
             }
             _ => {
                 if self.is_macro {
@@ -447,6 +462,18 @@ impl<R: Reader> MacroIter<R> {
                 }
             }
         }
+    }
+
+    fn parse_strp(&mut self) -> Result<MacroString<R>> {
+        let offset = self.input.read_offset(self.format)?;
+        Ok(MacroString::StringPointer(DebugStrOffset(offset)))
+    }
+
+    fn parse_strx(&mut self) -> Result<MacroString<R>> {
+        let index = self.input.read_uleb128().and_then(R::Offset::from_u64)?;
+        Ok(MacroString::IndirectStringPointer(DebugStrOffsetsIndex(
+            index,
+        )))
     }
 }
 
@@ -889,5 +916,58 @@ mod tests {
             debug_str.get_str(text_offset).unwrap().slice(),
             b"LONGER_MACRO 1"
         );
+    }
+
+    #[test]
+    fn test_get_macros_dwo() {
+        for version in [4, 5] {
+            let section = Section::with_endian(Endian::Little)
+                .D16(version)
+                .D8(0) // Flags: 32-bit, no debug_line_offset, no opcode_operands_table
+                .D8(crate::DW_MACRO_define_strp.0)
+                .uleb(1); // line number
+            let section = if version == 4 {
+                section.uleb(0x135)
+            } else {
+                section.D32(0x135)
+            };
+            let section = section.D8(crate::DW_MACRO_undef_strp.0).uleb(2); // line number
+            let section = if version == 4 {
+                section.uleb(0x136)
+            } else {
+                section.D32(0x136)
+            };
+            let section = section
+                .D8(crate::DW_MACRO_end_file.0)
+                .D8(0) // end of unit
+                .get_contents()
+                .unwrap();
+            let debug_macro = DebugMacro::from(EndianSlice::new(&section, LittleEndian));
+
+            let string = |value| {
+                if version == 4 {
+                    MacroString::IndirectStringPointer(DebugStrOffsetsIndex(value))
+                } else {
+                    MacroString::StringPointer(DebugStrOffset(value))
+                }
+            };
+            let mut iter = debug_macro.get_macros_dwo(DebugMacroOffset(0)).unwrap();
+            assert_eq!(
+                iter.next(),
+                Ok(Some(MacroEntry::Define {
+                    line: 1,
+                    text: string(0x135),
+                }))
+            );
+            assert_eq!(
+                iter.next(),
+                Ok(Some(MacroEntry::Undef {
+                    line: 2,
+                    name: string(0x136),
+                }))
+            );
+            assert_eq!(iter.next(), Ok(Some(MacroEntry::EndFile)));
+            assert_eq!(iter.next(), Ok(None));
+        }
     }
 }
