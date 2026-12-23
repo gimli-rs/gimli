@@ -2793,13 +2793,23 @@ pub(crate) mod convert {
             convert_address: &dyn Fn(u64) -> Option<Address>,
         ) -> ConvertResult<()> {
             for attr in &entry.attrs {
-                if attr.name() == constants::DW_AT_GNU_locviews {
-                    // This is a GNU extension that is not supported, and is safe to ignore.
-                    // TODO: remove this when we support it.
-                } else {
-                    let value =
-                        self.convert_attribute_value(entry.read_unit, attr, convert_address)?;
-                    self.unit.get_mut(id).set(attr.name(), value);
+                match attr.name() {
+                    constants::DW_AT_GNU_locviews => {
+                        // This is a GNU extension that is not supported, and is safe to ignore.
+                        // TODO: remove this when we support it.
+                    }
+                    constants::DW_AT_macro_info
+                    | constants::DW_AT_macros
+                    | constants::DW_AT_GNU_macros => {
+                        // Writing `.debug_macinfo` and `.debug_macro` is not supported,
+                        // so these references would be invalid.
+                        // TODO: remove this when we support it.
+                    }
+                    _ => {
+                        let value =
+                            self.convert_attribute_value(entry.read_unit, attr, convert_address)?;
+                        self.unit.get_mut(id).set(attr.name(), value);
+                    }
                 }
             }
             Ok(())
@@ -3596,6 +3606,11 @@ mod tests {
                             read::AttributeValue::SecOffset(0x1234),
                         ),
                         (
+                            constants::DW_AT_GNU_macros,
+                            AttributeValue::DebugMacroRef(DebugMacroOffset(0x1234)),
+                            read::AttributeValue::SecOffset(0x1234),
+                        ),
+                        (
                             constants::DW_AT_name,
                             AttributeValue::DebugTypesRef(DebugTypeSignature(0x1234)),
                             read::AttributeValue::DebugTypesRef(DebugTypeSignature(0x1234)),
@@ -3829,14 +3844,23 @@ mod tests {
                     let convert_root = convert_unit.get(convert_unit.root());
                     let mut convert_entries = convert_root.children();
 
-                    let mut get_convert_attr = |name| {
+                    let mut try_get_convert_attr = |name| {
                         let convert_entry = convert_unit.get(*convert_entries.next().unwrap());
-                        convert_entry.get(name).unwrap()
+                        convert_entry.get(name)
                     };
                     for (name, attr, _) in &attributes {
-                        let convert_attr = get_convert_attr(*name);
-                        assert_eq!(convert_attr, attr);
+                        let convert_attr = try_get_convert_attr(*name);
+                        if matches!(
+                            attr,
+                            AttributeValue::DebugMacinfoRef(_) | AttributeValue::DebugMacroRef(_)
+                        ) {
+                            // Writing `.debug_macinfo` and `.debug_macro` is not supported.
+                            assert_eq!(convert_attr, None);
+                        } else {
+                            assert_eq!(convert_attr, Some(attr));
+                        }
                     }
+                    let mut get_convert_attr = |name| try_get_convert_attr(name).unwrap();
                     for (name, _, _, attr) in &attributes2 {
                         let convert_attr = get_convert_attr(*name);
                         assert_eq!(convert_attr, attr);
