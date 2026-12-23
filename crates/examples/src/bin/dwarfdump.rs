@@ -1291,7 +1291,9 @@ fn dump_entries<R: Reader, W: Write>(
                     if let gimli::AttributeValue::DebugMacinfoRef(offset) = attr.value() {
                         deferred_macinfo.push(offset);
                     }
-                } else if attr.name() == gimli::DW_AT_macros {
+                } else if attr.name() == gimli::DW_AT_macros
+                    || attr.name() == gimli::DW_AT_GNU_macros
+                {
                     if let gimli::AttributeValue::DebugMacroRef(offset) = attr.value() {
                         deferred_macros.push(offset);
                     }

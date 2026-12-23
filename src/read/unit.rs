@@ -1645,7 +1645,7 @@ impl<R: Reader> Attribute<R> {
             constants::DW_AT_rvalue_reference => {
                 flag!();
             }
-            constants::DW_AT_macros => {
+            constants::DW_AT_macros | constants::DW_AT_GNU_macros => {
                 macroptr!();
             }
             constants::DW_AT_call_all_calls => {
@@ -1919,6 +1919,7 @@ fn allow_section_offset(name: constants::DwAt, version: u16) -> bool {
         | constants::DW_AT_frame_base
         | constants::DW_AT_macro_info
         | constants::DW_AT_macros
+        | constants::DW_AT_GNU_macros
         | constants::DW_AT_segment
         | constants::DW_AT_static_link
         | constants::DW_AT_use_location
@@ -3992,6 +3993,24 @@ mod tests {
                 data4,
                 AttributeValue::SecOffset(0x0102_0304),
                 AttributeValue::DebugLocListsBase(DebugLocListsBase(0x0102_0304)),
+            ),
+            (
+                Format::Dwarf32,
+                3,
+                constants::DW_AT_GNU_macros,
+                constants::DW_FORM_data4,
+                data4,
+                AttributeValue::SecOffset(0x0102_0304),
+                AttributeValue::DebugMacroRef(DebugMacroOffset(0x0102_0304)),
+            ),
+            (
+                Format::Dwarf32,
+                4,
+                constants::DW_AT_GNU_macros,
+                constants::DW_FORM_sec_offset,
+                data4,
+                AttributeValue::SecOffset(0x0102_0304),
+                AttributeValue::DebugMacroRef(DebugMacroOffset(0x0102_0304)),
             ),
         ];
 
