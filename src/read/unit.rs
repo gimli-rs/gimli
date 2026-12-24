@@ -135,11 +135,12 @@ impl<T: ReaderOffset> UnitOffset<T> {
     /// Does not check that the offset is in bounds or valid. This is because often you
     /// will know that the offset came from this unit so it must be valid.
     /// For offsets of uncertain origin, use [`UnitOffset::is_in_bounds`] first.
+    /// The result wraps on overflow.
     pub fn to_unit_section_offset<R>(&self, unit: &UnitHeader<R>) -> UnitSectionOffset<T>
     where
         R: Reader<Offset = T>,
     {
-        UnitSectionOffset(unit.offset().0 + self.0)
+        UnitSectionOffset(unit.offset().0.wrapping_add(self.0))
     }
 
     /// Convert an offset to be relative to the start of the `.debug_info` section,
@@ -5731,6 +5732,44 @@ mod tests {
         assert_eq!(unit.length_including_self(), 12);
         unit.unit_length = 10;
         assert_eq!(unit.length_including_self(), 22);
+    }
+
+    #[test]
+    fn test_unit_offset_overflow() {
+        let padding = &[0; 10];
+        let entries = &[0; 20];
+        let encoding = Encoding {
+            format: Format::Dwarf32,
+            version: 4,
+            address_size: 4,
+        };
+        let mut unit = UnitHeader {
+            encoding,
+            unit_length: 0,
+            unit_type: UnitType::Compilation,
+            debug_abbrev_offset: DebugAbbrevOffset(0),
+            section: SectionId::DebugInfo,
+            unit_offset: UnitSectionOffset(0),
+            entries_buf: EndianSlice::new(entries, LittleEndian),
+        };
+        Section::with_endian(Endian::Little)
+            .append_bytes(padding)
+            .unit(&mut unit);
+        assert_eq!(unit.offset(), UnitSectionOffset(10));
+
+        // A malformed reference can have any offset, so this must not panic.
+        let offset = UnitOffset(usize::MAX);
+        assert!(!offset.is_in_bounds(&unit));
+        assert_eq!(offset.to_unit_section_offset(&unit), UnitSectionOffset(9));
+        assert_eq!(offset.to_debug_info_offset(&unit), Some(DebugInfoOffset(9)));
+        assert_eq!(offset.to_debug_types_offset(&unit), None);
+
+        unit.section = SectionId::DebugTypes;
+        assert_eq!(offset.to_debug_info_offset(&unit), None);
+        assert_eq!(
+            offset.to_debug_types_offset(&unit),
+            Some(DebugTypesOffset(9))
+        );
     }
 
     #[test]
