@@ -123,6 +123,13 @@ pub struct CommonInformationEntry {
     /// True for signal trampolines.
     pub signal_trampoline: bool,
 
+    /// True if return addresses are signed with the AArch64 pointer
+    /// authentication B key instead of the A key.
+    pub addresses_signed_with_b_key: bool,
+
+    /// True for AArch64 frames that use memory tagging.
+    pub mte_tagged_frame: bool,
+
     /// The initial instructions upon entry to this function.
     instructions: Vec<CallFrameInstruction>,
 }
@@ -146,6 +153,8 @@ impl CommonInformationEntry {
             lsda_encoding: None,
             fde_address_encoding: constants::DW_EH_PE_absptr,
             signal_trampoline: false,
+            addresses_signed_with_b_key: false,
+            mte_tagged_frame: false,
             instructions: Vec::new(),
         }
     }
@@ -159,6 +168,8 @@ impl CommonInformationEntry {
         self.personality.is_some()
             || self.lsda_encoding.is_some()
             || self.signal_trampoline
+            || self.addresses_signed_with_b_key
+            || self.mte_tagged_frame
             || self.fde_address_encoding != constants::DW_EH_PE_absptr
     }
 
@@ -206,6 +217,12 @@ impl CommonInformationEntry {
             }
             if self.signal_trampoline {
                 w.write_u8(b'S')?;
+            }
+            if self.addresses_signed_with_b_key {
+                w.write_u8(b'B')?;
+            }
+            if self.mte_tagged_frame {
+                w.write_u8(b'G')?;
             }
         }
         w.write_u8(0)?;
@@ -688,6 +705,8 @@ pub(crate) mod convert {
                 .fde_address_encoding()
                 .unwrap_or(constants::DW_EH_PE_absptr);
             cie.signal_trampoline = from_cie.is_signal_trampoline();
+            cie.addresses_signed_with_b_key = from_cie.addresses_signed_with_b_key();
+            cie.mte_tagged_frame = from_cie.is_mte_tagged_frame();
 
             let mut offset = 0;
             let mut from_instructions = from_cie.instructions(frame, bases);
@@ -936,6 +955,8 @@ mod tests {
                         Address::Constant(0x1235),
                     ));
                     cie3.signal_trampoline = true;
+                    cie3.addresses_signed_with_b_key = true;
+                    cie3.mte_tagged_frame = true;
                     let cie3_id = frames.add_cie(cie3.clone());
                     assert_ne!(cie2_id, cie3_id);
                     assert_eq!(cie3_id, frames.add_cie(cie3.clone()));

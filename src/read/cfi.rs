@@ -1178,10 +1178,9 @@ where
 /// is safe to handle without reading z-style CIE or FDE augmentation data.
 ///
 /// Only payload-free augmentation flags can be handled without a leading `z`.
-/// Currently this means bare `S`. Other payload-free flags, such as `B` or `G`,
-/// could be handled the same way if support is added, but data-bearing
-/// augmentations such as `L`, `P`, and `R` require z-style augmentation data
-/// and are not accepted bare.
+/// This means `S`, and the AArch64 `B` and `G` flags.
+/// Data-bearing augmentations such as `L`, `P`, and `R` require z-style
+/// augmentation data and are not accepted bare.
 ///
 /// [ehframe]: https://refspecs.linuxfoundation.org/LSB_3.0.0/LSB-Core-generic/LSB-Core-generic/ehframechpt.html
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -1221,6 +1220,14 @@ pub struct Augmentation {
     /// This may come from z-style `S` or from bare `S` as emitted by GNU as for
     /// `.debug_frame`.
     is_signal_trampoline: bool,
+
+    /// True if the return addresses in this CIE's FDEs are signed with the
+    /// AArch64 pointer authentication B key instead of the A key (`B`).
+    addresses_signed_with_b_key: bool,
+
+    /// True if this CIE's FDEs are for AArch64 frames that use memory tagging
+    /// (`G`).
+    is_mte_tagged_frame: bool,
 }
 
 impl Augmentation {
@@ -1281,6 +1288,8 @@ impl Augmentation {
                     augmentation.fde_address_encoding = Some(encoding);
                 }
                 b'S' => augmentation.is_signal_trampoline = true,
+                b'B' => augmentation.addresses_signed_with_b_key = true,
+                b'G' => augmentation.is_mte_tagged_frame = true,
                 _ => return Err(Error::UnknownAugmentation),
             }
 
@@ -1562,6 +1571,18 @@ impl<R: Reader> CommonInformationEntry<R> {
     /// True if this CIE's FDEs are trampolines for signal handlers.
     pub fn is_signal_trampoline(&self) -> bool {
         self.augmentation.is_some_and(|a| a.is_signal_trampoline)
+    }
+
+    /// True if the return addresses in this CIE's FDEs are signed with the
+    /// AArch64 pointer authentication B key instead of the A key.
+    pub fn addresses_signed_with_b_key(&self) -> bool {
+        self.augmentation
+            .is_some_and(|a| a.addresses_signed_with_b_key)
+    }
+
+    /// True if this CIE's FDEs are for AArch64 frames that use memory tagging.
+    pub fn is_mte_tagged_frame(&self) -> bool {
+        self.augmentation.is_some_and(|a| a.is_mte_tagged_frame)
     }
 
     /// > A constant that is factored out of all advance location instructions
@@ -7273,6 +7294,102 @@ mod tests {
     }
 
     #[test]
+    #[allow(non_snake_case)]
+    fn test_augmentation_parse_B() {
+        let bases = Default::default();
+        let address_size = 8;
+        let rest = [9, 8, 7, 6, 5, 4, 3, 2, 1];
+
+        let section = Section::with_endian(Endian::Little)
+            .uleb(1)
+            // R
+            .D8(constants::DW_EH_PE_uleb128.0)
+            .append_bytes(&rest)
+            .get_contents()
+            .unwrap();
+        let section = EhFrame::new(&section, LittleEndian);
+        let input = &mut section.section().clone();
+        let aug_str = &mut EndianSlice::new(b"zRB", LittleEndian);
+
+        let augmentation = Augmentation {
+            z_augmentation: true,
+            fde_address_encoding: Some(constants::DW_EH_PE_uleb128),
+            addresses_signed_with_b_key: true,
+            ..Default::default()
+        };
+
+        assert_eq!(
+            Augmentation::parse(aug_str, &bases, address_size, &section, input),
+            Ok(augmentation)
+        );
+        assert_eq!(*input, EndianSlice::new(&rest, LittleEndian));
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn test_augmentation_parse_G() {
+        let bases = Default::default();
+        let address_size = 8;
+        let rest = [9, 8, 7, 6, 5, 4, 3, 2, 1];
+
+        let section = Section::with_endian(Endian::Little)
+            .uleb(0)
+            .append_bytes(&rest)
+            .get_contents()
+            .unwrap();
+        let section = EhFrame::new(&section, LittleEndian);
+        let input = &mut section.section().clone();
+        let aug_str = &mut EndianSlice::new(b"zG", LittleEndian);
+
+        let augmentation = Augmentation {
+            z_augmentation: true,
+            is_mte_tagged_frame: true,
+            ..Default::default()
+        };
+
+        assert_eq!(
+            Augmentation::parse(aug_str, &bases, address_size, &section, input),
+            Ok(augmentation)
+        );
+        assert_eq!(*input, EndianSlice::new(&rest, LittleEndian));
+    }
+
+    #[test]
+    fn test_eh_frame_entries_b_key_augmentation() {
+        // A "zRB" CIE followed by a "zR" CIE: parsing the first must not stop
+        // iteration before the second.
+        #[rustfmt::skip]
+        let data = [
+            16, 0, 0, 0, 0, 0, 0, 0, 1, b'z', b'R', b'B', 0, 4, 0x78, 30, 1, 0x1b, 0, 0,
+            16, 0, 0, 0, 0, 0, 0, 0, 1, b'z', b'R', 0, 4, 0x78, 30, 1, 0x1b, 0, 0, 0,
+        ];
+        let section = EhFrame::new(&data, LittleEndian);
+        let bases = BaseAddresses::default();
+        let mut entries = section.entries(&bases);
+
+        match entries.next() {
+            Ok(Some(CieOrFde::Cie(cie))) => {
+                assert_eq!(cie.offset(), 0);
+                assert!(cie.addresses_signed_with_b_key());
+                assert!(!cie.is_mte_tagged_frame());
+                assert_eq!(
+                    cie.fde_address_encoding(),
+                    Some(constants::DW_EH_PE_pcrel | constants::DW_EH_PE_sdata4)
+                );
+            }
+            otherwise => panic!("Unexpected result: {:#?}", otherwise),
+        }
+        match entries.next() {
+            Ok(Some(CieOrFde::Cie(cie))) => {
+                assert_eq!(cie.offset(), 20);
+                assert!(!cie.addresses_signed_with_b_key());
+            }
+            otherwise => panic!("Unexpected result: {:#?}", otherwise),
+        }
+        assert_eq!(entries.next(), Ok(None));
+    }
+
+    #[test]
     fn test_augmentation_parse_all() {
         let bases = Default::default();
         let address_size = 8;
@@ -7292,7 +7409,7 @@ mod tests {
             .unwrap();
         let section = EhFrame::new(&section, LittleEndian);
         let input = &mut section.section().clone();
-        let aug_str = &mut EndianSlice::new(b"zLPRS", LittleEndian);
+        let aug_str = &mut EndianSlice::new(b"zLPRSBG", LittleEndian);
 
         let augmentation = Augmentation {
             z_augmentation: true,
@@ -7300,6 +7417,8 @@ mod tests {
             personality: Some((constants::DW_EH_PE_udata8, Pointer::Direct(0x1bad_f00d))),
             fde_address_encoding: Some(constants::DW_EH_PE_uleb128),
             is_signal_trampoline: true,
+            addresses_signed_with_b_key: true,
+            is_mte_tagged_frame: true,
         };
 
         assert_eq!(
