@@ -226,6 +226,18 @@ impl Value {
         Ok(value)
     }
 
+    /// Create a `Value` with the given `value_type` from an `i64` value.
+    ///
+    /// This is the same as `from_u64` for integral types, but preserves the sign
+    /// for floating point types.
+    fn from_i64(value_type: ValueType, value: i64) -> Result<Value> {
+        match value_type {
+            ValueType::F32 => Ok(Value::F32(value as f32)),
+            ValueType::F64 => Ok(Value::F64(value as f64)),
+            _ => Value::from_u64(value_type, value as u64),
+        }
+    }
+
     /// Create a `Value` with the given `value_type` from a `f32` value.
     ///
     /// The `value_type` may be integral or floating point.
@@ -282,6 +294,10 @@ impl Value {
         match self {
             Value::F32(value) => Value::from_f32(value_type, value),
             Value::F64(value) => Value::from_f64(value_type, value),
+            Value::I8(value) => Value::from_i64(value_type, value.into()),
+            Value::I16(value) => Value::from_i64(value_type, value.into()),
+            Value::I32(value) => Value::from_i64(value_type, value.into()),
+            Value::I64(value) => Value::from_i64(value_type, value),
             _ => Value::from_u64(value_type, self.to_u64(addr_mask)?),
         }
     }
@@ -981,6 +997,28 @@ mod tests {
             (Value::I64(1), ValueType::U64, Ok(Value::U64(1))),
             (Value::U64(1), ValueType::F64, Ok(Value::F64(1.))),
             (Value::F64(1.), ValueType::Generic, Ok(Value::Generic(1))),
+            // Signed integers to floating point
+            (Value::I8(-1), ValueType::F32, Ok(Value::F32(-1.))),
+            (Value::I16(-1), ValueType::F64, Ok(Value::F64(-1.))),
+            (Value::I32(-1), ValueType::F32, Ok(Value::F32(-1.))),
+            (Value::I32(-1), ValueType::F64, Ok(Value::F64(-1.))),
+            (Value::I64(-1), ValueType::F32, Ok(Value::F32(-1.))),
+            (
+                Value::I64(i64::MIN),
+                ValueType::F64,
+                Ok(Value::F64(i64::MIN as f64)),
+            ),
+            // Unsigned integers to floating point
+            (
+                Value::Generic(0xffff_ffff),
+                ValueType::F64,
+                Ok(Value::F64(4_294_967_295.)),
+            ),
+            (
+                Value::U64(!0),
+                ValueType::F64,
+                Ok(Value::F64(u64::MAX as f64)),
+            ),
         ] {
             assert_eq!(v.convert(t, addr_mask), result);
         }
